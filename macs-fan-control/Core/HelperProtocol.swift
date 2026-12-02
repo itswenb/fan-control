@@ -4,7 +4,7 @@ public enum HelperConstants {
     public static let machService = "com.itswenb.fancontrol.helper"
     public static let appIdentifier = "com.itswenb.fancontrol"
     public static let plistName = machService + ".plist"
-    public static let protocolVersion = 4
+    public static let protocolVersion = 5
     public static let leaseTimeout: TimeInterval = 15
     public static let installedHelperPath = "/Library/PrivilegedHelperTools/" + machService
     public static let daemonPath = "/Library/LaunchDaemons/" + plistName
@@ -20,7 +20,7 @@ public enum HelperConstants {
 
 public struct HelperRequest: Codable, Sendable {
     public enum Operation: String, Codable, Sendable {
-        case status, apply, heartbeat, restore, prepareUninstall, cancelUninstall
+        case status, apply, restore, prepareUninstall, cancelUninstall
         case sleepStatus, sleepEnable, sleepHeartbeat, sleepDisable, sleepDiagnostics
 
         public var isSleepOperation: Bool {
@@ -32,6 +32,7 @@ public struct HelperRequest: Codable, Sendable {
     }
     public var version = HelperConstants.protocolVersion
     public var operation: Operation
+    public var fanIntentSequence: UInt64?
     public var policies: [FanPolicy]
     public var temperatureSources: [ControlTemperatureSource]
     public init(operation: Operation, policies: [FanPolicy] = [], temperatureSources: [ControlTemperatureSource] = []) {
@@ -48,7 +49,13 @@ public struct HelperReply: Codable, Sendable {
     public var readingsNotReady: Bool?
     /// 已确认写入后读数过期，服务正回收控制。 / Confirmed write aged the sample; recovery is in progress.
     public var confirmedWriteStale: Bool?
+    /// 取得会话后、首次目标写入前样本老化；必须等待安全恢复。 / Sample aged after claiming the session, before a target write.
+    public var controlSampleExpired: Bool?
     public var ownsSession = false
+    public var ownsIntent: Bool?
+    public var controlSnapshot: HardwareSnapshot?
+    public var statusAge: TimeInterval?
+    public var stateUnavailable: Bool?
     public var sleepStatus: SleepInhibitionStatus?
     public var sleepDiagnostics: String?
     public init(available: Bool, status: SessionStatus? = nil, error: String? = nil) {

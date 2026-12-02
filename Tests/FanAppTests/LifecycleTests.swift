@@ -82,6 +82,7 @@ private final class MemoryReader: HardwareSampling {
     var stale = false
     var holdSample = false
     var sampleContinuation: CheckedContinuation<Void, Never>?
+    var resultOverride: HardwareSnapshot?
 
     init(driver: MemoryDriver) { self.driver = driver }
     func reset() async {}
@@ -98,6 +99,7 @@ private final class MemoryReader: HardwareSampling {
     private func readSnapshot() async throws -> HardwareSnapshot {
         samples += 1
         if holdSample { await withCheckedContinuation { sampleContinuation = $0 } }
+        if let resultOverride { return resultOverride }
         let now = Date()
         driver.value.timestamp = now
         driver.value.fans[0].sampledAt = now
@@ -118,14 +120,20 @@ private final class MemoryService: ControlServiceConnection {
     let session: ControlSession
     let client = UUID()
     var requests: [HelperRequest.Operation] = []
+    var reportsIntent = false
+    var controlSnapshotOverride: HardwareSnapshot?
     var holdRestore = false
     var holdStatus = false
+    var statusError: HelperClientError?
     var failApply = false
+    var applyRejection: String?
     var confirmedStaleFailures = 0
+    var sampleExpiredFailures = 0
     var overrideRecoveryReason: RecoveryReason?
     var holdApply = false
     var applyContinuation: CheckedContinuation<Void, Never>?
     var connectionRevision = 0
+    var intentRevision = 0
     var timeoutsBeforeApply = 0
     var timeoutsAfterApply = 0
     var onApplyTimeout: (() -> Void)?
@@ -151,13 +159,21 @@ private final class MemoryService: ControlServiceConnection {
         requests.append(request.operation)
         switch request.operation {
         case .apply:
+            if let applyRejection { throw HelperClientError.remote(applyRejection) }
+            intentRevision += 1
+            let expectedIntent = intentRevision
             let expectedConnection = connectionRevision
             if holdApply { await withCheckedContinuation { applyContinuation = $0 } }
-            guard connectionRevision == expectedConnection else { throw HelperClientError.disconnected }
+            guard connectionRevision == expectedConnection, intentRevision == expectedIntent else { throw HelperClientError.disconnected }
             if confirmedStaleFailures > 0 {
                 confirmedStaleFailures -= 1
                 overrideRecoveryReason = .postWriteStale
                 throw HelperClientError.confirmedWriteStale
+            }
+            if sampleExpiredFailures > 0 {
+                sampleExpiredFailures -= 1
+                overrideRecoveryReason = .samplingInterrupted
+                throw HelperClientError.controlSampleExpired
             }
             if failApply { throw ControlError.invalidRPM }
             if timeoutsBeforeApply > 0 {
@@ -176,17 +192,23 @@ private final class MemoryService: ControlServiceConnection {
                 throw transportError
             }
         case .restore:
+            intentRevision += 1
             if holdRestore { await withCheckedContinuation { restoreContinuation = $0 } }
-            try session.release(client: client)
-        case .heartbeat: session.heartbeat(client: client, uptime: ProcessInfo.processInfo.systemUptime)
+            do { try session.release(client: client) }
+            catch { throw HelperClientError.remote(error.localizedDescription) }
         case .status:
             if holdStatus { await withCheckedContinuation { statusContinuation = $0 } }
+            if let statusError { throw statusError }
         default: break
         }
         var currentStatus = session.status
         if let overrideRecoveryReason { currentStatus.recoveryReason = overrideRecoveryReason }
         var reply = HelperReply(available: true, status: currentStatus)
         reply.ownsSession = session.status.owner == client
+        if reportsIntent {
+            reply.ownsIntent = session.status.intentOwner == client
+            reply.controlSnapshot = controlSnapshotOverride ?? session.lastSnapshot
+        }
         return reply
     }
 }
@@ -229,6 +251,150 @@ private final class Fixture {
 
 @MainActor
 struct LifecycleTests {
+    @Test func helperInitializationErrorDoesNotAskToReinstall() async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        let detail = ControlError.invalidConfiguration.localizedDescription
+        f.service.statusError = .remote(detail)
+        f.store.start()
+        try await waitUntil { f.store.helperMessage.contains(detail) }
+        #expect(f.store.helperMessage == detail)
+        #expect(!f.store.helperAvailable && !f.store.helperConnectionFailed)
+        #expect(f.service.disconnects == 0)
+
+        f.service.statusError = nil
+        f.store.retry()
+        try await waitUntil { f.store.helperAvailable }
+    }
+
+    @Test func rejectedPolicyChangeKeepsThePreviousControlSession() async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        try await f.store.apply([f.policy])
+        f.service.applyRejection = SessionError.busy.localizedDescription
+        await #expect(throws: HelperClientError.self) { try await f.store.applyFullSpeed() }
+
+        #expect(f.service.disconnects == 0)
+        #expect(f.service.session.status.owner == f.service.client)
+        #expect(f.driver.restores == 0)
+
+        f.store.start()
+        try await waitUntil { f.store.canControl && !f.store.recoveryUnconfirmed }
+        #expect(f.store.displayPolicies == [f.policy] && f.service.applyCount == 2)
+    }
+
+    @Test func unconfirmedRestoreKeepsConnectionUntilTheHelperRecovers() async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        try await f.store.apply([f.policy])
+        f.driver.failRestore = true
+        await #expect(throws: HelperClientError.self) { try await f.store.restoreHardware() }
+        #expect(f.store.recoveryUnconfirmed && f.service.disconnects == 0)
+        #expect(f.service.session.status.recoveryBlocked)
+
+        f.driver.failRestore = false
+        f.service.session.tick(uptime: ProcessInfo.processInfo.systemUptime, now: Date())
+        f.store.start()
+        try await waitUntil { !f.store.recoveryUnconfirmed && f.store.displayPolicies.isEmpty }
+        #expect(f.driver.value.fans[0].mode == .automatic && f.service.applyCount == 1)
+    }
+
+    @Test func systemAutomaticStillReleasesWhenStatusCacheIsUnavailable() async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        try await f.store.apply([f.policy])
+        f.service.statusError = .stateUnavailable
+        f.store.start()
+        try await waitUntil { !f.store.helperAvailable && f.store.hasCustomControl }
+
+        f.store.restoreAutomatic()
+        try await waitUntil { f.service.requests.contains(.restore) && !f.store.controlPending }
+        #expect(f.driver.value.fans[0].mode == .automatic && f.service.disconnects == 0)
+    }
+
+    @Test(arguments: [false, true])
+    func serviceTemperatureUpdatesMenuWhileMonitoringIsBlocked(full: Bool) async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.service.reportsIntent = true
+        try await f.store.apply([f.policy])
+        f.store.settings.sensorID = "T0"
+        f.store.setDetailedMonitoring(full)
+        let sampledAt = Date().addingTimeInterval(-1)
+        var shared = f.driver.value
+        shared.sensors[0].celsius = 77; shared.sensors[0].sampledAt = sampledAt
+        shared.sensors[0].name = "raw service name"
+        shared.fans[0].rpm = nil
+        f.service.controlSnapshotOverride = shared
+        f.store.snapshot?.sensors[0].name = "Library CPU"
+        f.store.snapshot?.sensors[0].sampledAt = Date().addingTimeInterval(-10)
+        f.store.snapshot?.fans[0].rpm = 2_167
+        f.reader.holdSample = true
+        f.store.start()
+        try await waitUntil(timeout: 2) { f.reader.sampleContinuation != nil && f.store.selectedSensor?.celsius == 77 }
+        #expect(f.store.selectedSensor?.sampledAt == sampledAt)
+        #expect(f.store.selectedSensor?.name == "Library CPU")
+        #expect(f.store.selectedSensor?.isFresh(at: f.store.now) == true)
+        #expect(f.store.selectedSensor?.isFresh(at: sampledAt.addingTimeInterval(3.01)) == false)
+        #expect(f.store.snapshot?.fans[0].rpm == 2_167 && f.reader.samples == 1)
+        #expect(f.service.applyCount == 1)
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func monitoringAndServiceKeepNewestTemperature(full: Bool, serviceIsNewer: Bool) async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.service.reportsIntent = true
+        try await f.store.apply([f.policy])
+        f.store.settings.sensorID = "T0"
+        f.store.setDetailedMonitoring(full)
+        let sampledAt = Date()
+        var older = f.driver.value
+        older.sensors[0].celsius = 50; older.sensors[0].sampledAt = serviceIsNewer ? sampledAt.addingTimeInterval(-1) : sampledAt
+        older.timestamp = sampledAt.addingTimeInterval(-1)
+        f.reader.resultOverride = older
+        var shared = f.driver.value
+        shared.sensors[0].celsius = 77; shared.sensors[0].sampledAt = serviceIsNewer ? sampledAt : sampledAt.addingTimeInterval(-1)
+        f.service.controlSnapshotOverride = shared
+        f.reader.holdSample = true
+        f.store.start()
+        try await waitUntil(timeout: 2) { f.reader.sampleContinuation != nil && f.service.requests.contains(.status) }
+        f.reader.holdSample = false
+        f.reader.sampleContinuation?.resume(); f.reader.sampleContinuation = nil
+        try await waitUntil(timeout: 2) { f.store.snapshot?.timestamp == older.timestamp }
+        #expect(f.store.selectedSensor?.celsius == (serviceIsNewer ? 77 : 50))
+        #expect(f.store.selectedSensor?.sampledAt == sampledAt)
+    }
+
+    @Test(arguments: ["stale", "missingDate", "missingValue", "nan", "future", "wrongModel", "wrongSource"])
+    func serviceTemperatureNeverFreshensInvalidOrForeignReadings(kind: String) async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.service.reportsIntent = true
+        try await f.store.apply([f.policy])
+        f.store.settings.sensorID = "T0"
+        f.store.setDetailedMonitoring(false)
+        let oldDate = Date().addingTimeInterval(-10)
+        f.store.snapshot?.sensors[0].sampledAt = oldDate
+        var shared = f.driver.value
+        switch kind {
+        case "stale": shared.sensors[0].sampledAt = oldDate
+        case "missingDate": shared.sensors[0].sampledAt = nil
+        case "missingValue": shared.sensors[0].celsius = nil
+        case "wrongSource": shared.source = .demo
+        case "nan": shared.sensors[0].celsius = .nan
+        case "future": shared.sensors[0].sampledAt = Date().addingTimeInterval(60)
+        default: shared.model = "another device"
+        }
+        f.service.controlSnapshotOverride = shared
+        f.reader.holdSample = true
+        f.store.start()
+        try await waitUntil(timeout: 2) { f.reader.sampleContinuation != nil && f.service.requests.contains(.status) }
+        #expect(f.store.selectedSensor?.sampledAt == oldDate)
+        #expect(f.store.selectedSensor?.isFresh(at: f.store.now) == false)
+        #expect(f.reader.samples == 1 && f.service.applyCount == 1)
+    }
+
     private func waitUntil(timeout: TimeInterval = 5, _ condition: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(timeout)
         while !condition(), Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
@@ -348,15 +514,15 @@ struct LifecycleTests {
         #expect(f.store.hardwareOverview == nil && f.store.sensorCatalog.isEmpty)
     }
 
-    @Test func healthyHeartbeatsDoNotPollInstallationAndReopeningChecksIt() async throws {
+    @Test func healthyStatusPollingDoesNotCheckInstallationUntilReopening() async throws {
         let f = try Fixture()
         defer { f.close() }
         try await f.store.applyFullSpeed()
         f.store.start()
-        try await waitUntil { f.reader.samples >= 1 && f.service.requests.filter { $0 == .heartbeat }.count >= 1 }
+        try await waitUntil { f.reader.samples >= 1 && f.service.requests.filter { $0 == .status }.count >= 1 }
         let bundleChecks = f.service.bundleChecks, installationChecks = f.service.installationChecks
-        let heartbeats = f.service.requests.filter { $0 == .heartbeat }.count
-        try await waitUntil { f.service.requests.filter { $0 == .heartbeat }.count >= heartbeats + 2 }
+        let statusRequests = f.service.requests.filter { $0 == .status }.count
+        try await waitUntil { f.service.requests.filter { $0 == .status }.count >= statusRequests + 2 }
         #expect(f.service.bundleChecks == bundleChecks)
         #expect(f.service.installationChecks == installationChecks)
         #expect(f.service.applyCount == 1)
@@ -376,11 +542,11 @@ struct LifecycleTests {
         f.store.start()
         try await waitUntil { f.reader.samples >= 3 }
         #expect(f.service.applyCount == 1)
-        #expect(f.service.requests.filter { $0 == .heartbeat }.count >= 3)
+        #expect(f.service.requests.filter { $0 == .status }.count >= 3)
         #expect(f.store.policies == [f.policy])
     }
 
-    @Test func blockedTemperatureReadDoesNotBlockControlHeartbeat() async throws {
+    @Test func blockedTemperatureReadDoesNotBlockControlStatusPolling() async throws {
         let f = try Fixture()
         defer { f.close() }
         try await f.store.apply([f.policy])
@@ -388,11 +554,11 @@ struct LifecycleTests {
         f.store.start()
         let time = f.store.now
         try await waitUntil { f.reader.sampleContinuation != nil }
-        try await waitUntil { f.service.requests.filter { $0 == .heartbeat }.count >= 2 }
+        try await waitUntil { f.service.requests.filter { $0 == .status }.count >= 2 }
         #expect(f.reader.samples == 1)
         #expect(f.service.session.status.policies == [f.policy])
         #expect(f.service.applyCount == 1)
-        #expect(f.store.now == time, "控制心跳不能重复触发整张监控表刷新")
+        #expect(f.store.now == time, "控制状态轮询不能重复触发整张监控表刷新")
     }
 
     @Test func blockedReadStillMarksOldDataStale() async throws {
@@ -404,8 +570,8 @@ struct LifecycleTests {
         try await waitUntil { f.store.snapshot?.sensors[0].isFresh(at: f.store.now) == false }
         #expect(f.store.menuLines[0] == "—")
         let time = f.store.now
-        let heartbeats = f.service.requests.filter { $0 == .heartbeat }.count
-        try await waitUntil { f.service.requests.filter { $0 == .heartbeat }.count > heartbeats }
+        let statusRequests = f.service.requests.filter { $0 == .status }.count
+        try await waitUntil { f.service.requests.filter { $0 == .status }.count > statusRequests }
         #expect(f.store.now == time, "读数已经失效后不需要每秒重新绘制相同的失效状态")
         #expect(f.service.applyCount == 1)
     }
@@ -423,7 +589,7 @@ struct LifecycleTests {
         f.store.snapshot = f.driver.value
     }
 
-    @Test func closingIconOnlyWindowKeepsMonitoringAndControlHeartbeat() async throws {
+    @Test func closingIconOnlyWindowKeepsMonitoringAndControlStatusPolling() async throws {
         let f = try Fixture()
         defer { f.close() }
         try await f.store.applyFullSpeed()
@@ -432,8 +598,8 @@ struct LifecycleTests {
         try await waitUntil { f.reader.samples >= 1 }
         f.store.setDetailedMonitoring(false)
         let samples = f.reader.samples
-        let heartbeats = f.service.requests.filter { $0 == .heartbeat }.count
-        try await waitUntil { f.service.requests.filter { $0 == .heartbeat }.count >= heartbeats + 2 }
+        let statusRequests = f.service.requests.filter { $0 == .status }.count
+        try await waitUntil { f.service.requests.filter { $0 == .status }.count >= statusRequests + 2 }
         #expect(f.reader.samples > samples)
         #expect(f.service.applyCount == 1)
         f.store.setDetailedMonitoring(true)
@@ -457,7 +623,7 @@ struct LifecycleTests {
         try await waitUntil { f.reader.fullSamples > fullSamples }
     }
 
-    @Test func backgroundAutomaticKeepsMonitoringAndControlSelectionRestartsHeartbeat() async throws {
+    @Test func backgroundAutomaticKeepsMonitoringAndControlSelectionRestartsStatusPolling() async throws {
         let f = try Fixture()
         defer { f.close() }
         f.store.settings.menuDisplay = .none
@@ -469,7 +635,7 @@ struct LifecycleTests {
         try await Task.sleep(for: .milliseconds(2_100))
         #expect(f.reader.samples > samples && f.service.requests.count == requests)
         try await f.store.applyFullSpeed()
-        try await waitUntil { f.service.requests.filter { $0 == .heartbeat }.count >= 2 }
+        try await waitUntil { f.service.requests.filter { $0 == .status }.count >= 2 }
         #expect(f.service.applyCount == 1)
         #expect(f.reader.samples > samples)
     }
@@ -500,26 +666,40 @@ struct LifecycleTests {
         f.service.disconnect()
         try await waitUntil { f.service.applyCount == 2 && !f.store.controlPending }
         let samples = f.reader.samples
-        let heartbeats = f.service.requests.filter { $0 == .heartbeat }.count
-        try await waitUntil { f.service.requests.filter { $0 == .heartbeat }.count >= heartbeats + 2 }
+        let statusRequests = f.service.requests.filter { $0 == .status }.count
+        try await waitUntil { f.service.requests.filter { $0 == .status }.count >= statusRequests + 2 }
         #expect(f.reader.samples > samples)
         #expect(f.store.activeBuiltIn == "full")
     }
 
-    @Test func heartbeatRecoveryResumesPresetWithoutSleep() async throws {
+    @Test func pausedStatusPollingKeepsPresetWithoutReapplying() async throws {
         let f = try Fixture()
         defer { f.close() }
         let preset = FanPreset(name: "编译", model: "test", source: .live, policies: [f.policy])
         f.store.presets = [preset]
         try await f.store.apply([f.policy], presetID: preset.id)
-        let uptime = ProcessInfo.processInfo.systemUptime + 16
-        f.service.session.tick(uptime: uptime, now: Date())
-        #expect(f.driver.value.fans[0].mode == .automatic)
+        f.service.session.tick(uptime: ProcessInfo.processInfo.systemUptime + 16, now: Date())
+        #expect(f.driver.value.fans[0].mode == .fixed)
         f.store.start()
-        try await waitUntil { f.service.applyCount == 2 && !f.store.controlPending }
-        #expect(f.store.activePresetName == "编译")
-        #expect(f.store.displayPolicies == [f.policy])
-        #expect(f.service.session.status.policies == [f.policy])
+        try await waitUntil { f.service.requests.filter { $0 == .status }.count >= 2 }
+        #expect(f.service.applyCount == 1)
+        #expect(f.store.activePresetName == "编译" && f.store.displayPolicies == [f.policy])
+    }
+
+    @Test func serviceOwnedRetryDoesNotCauseGUIToReapply() async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.service.reportsIntent = true
+        try await f.store.apply([f.policy])
+        f.driver.interruptedControlReads = 1; f.driver.interruptedFanOnlyReads = 1
+        f.service.session.tick(uptime: ProcessInfo.processInfo.systemUptime, now: Date())
+        #expect(f.service.session.status.owner == nil && f.service.session.status.intentOwner != nil)
+        f.store.start()
+        try await waitUntil { f.service.requests.filter { $0 == .status }.count >= 2 }
+        #expect(f.service.applyCount == 1 && f.store.hasCustomControl)
+        f.service.session.tick(uptime: ProcessInfo.processInfo.systemUptime + 30, now: Date())
+        try await waitUntil { f.store.displayPolicies == [f.policy] }
+        #expect(f.service.applyCount == 1 && f.driver.value.fans[0].mode == .fixed)
     }
 
     @Test func repeatedSlowSamplingRestoresAutomaticThenResumesAfterFreshReadings() async throws {
@@ -537,27 +717,39 @@ struct LifecycleTests {
         #expect(f.driver.value.fans[0].mode == .fixed)
     }
 
-    @Test func initialConfirmedStaleWriteRetriesOnlyAfterRecovery() async throws {
+    @Test(arguments: [false, true])
+    func initialExpiredSampleRetriesOnlyAfterRecovery(beforeFirstWrite: Bool) async throws {
         let f = try Fixture()
         defer { f.close() }
-        f.service.confirmedStaleFailures = 1
+        if beforeFirstWrite { f.service.sampleExpiredFailures = 1 }
+        else { f.service.confirmedStaleFailures = 1 }
         await #expect(throws: HelperClientError.self) { try await f.store.apply([f.policy]) }
         #expect(f.store.recoveryUnconfirmed && f.service.applyCount == 1)
         f.store.start()
         try await waitUntil { f.service.applyCount == 2 && f.service.session.status.policies == [f.policy] }
         #expect(f.driver.value.fans[0].mode == .fixed && !f.store.recoveryUnconfirmed)
+        #expect(f.service.disconnects == 0)
     }
 
-    @Test func postWriteStaleAutomaticRetryStopsAfterThreeAttempts() async throws {
+    @Test func expiredSampleDuringWakeRecoveryKeepsRetryingWithNewReadings() async throws {
         let f = try Fixture()
         defer { f.close() }
-        f.service.confirmedStaleFailures = 10
+        try await f.store.apply([f.policy])
+        f.service.sampleExpiredFailures = 4
+        f.store.suspend(); f.store.resume()
+        try await waitUntil(timeout: 25) { f.service.applyCount == 6 && f.service.session.status.policies == [f.policy] }
+        #expect(f.store.alertMessage == nil && !f.store.recoveryUnconfirmed)
+        #expect(f.service.disconnects == 0 && f.driver.value.fans[0].mode == .fixed)
+    }
+
+    @Test func postWriteStaleAutomaticRetryResumesAfterMoreThanThreeAttempts() async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.service.confirmedStaleFailures = 4
         await #expect(throws: HelperClientError.self) { try await f.store.apply([f.policy]) }
         f.store.start()
-        try await waitUntil(timeout: 18) { f.service.applyCount == 4 && f.store.alertMessage != nil }
-        let attempts = f.service.applyCount
-        try await Task.sleep(for: .seconds(2))
-        #expect(f.service.applyCount == attempts && f.driver.value.fans[0].mode == .automatic)
+        try await waitUntil(timeout: 25) { f.service.applyCount == 5 && f.service.session.status.owner != nil }
+        #expect(f.driver.value.fans[0].mode == .fixed && f.store.alertMessage == nil)
     }
 
     @Test func userAutomaticCancelsInFlightPostWriteRetry() async throws {
@@ -583,10 +775,9 @@ struct LifecycleTests {
         defer { f.close() }
         try await f.store.applyFullSpeed()
         let uptime = ProcessInfo.processInfo.systemUptime + 3.001
-        f.service.session.heartbeat(client: f.service.client, uptime: uptime)
         f.service.session.tick(uptime: uptime, now: Date())
         f.store.start()
-        try await waitUntil { f.reader.samples >= 2 && f.service.requests.filter { $0 == .heartbeat }.count >= 2 }
+        try await waitUntil { f.reader.samples >= 2 && f.service.requests.filter { $0 == .status }.count >= 2 }
         #expect(f.service.applyCount == 1)
         #expect(f.driver.restores == 0)
         #expect(f.driver.value.fans[0].mode == .fixed && f.driver.value.fans[0].target == 6_000)
@@ -617,7 +808,8 @@ struct LifecycleTests {
         try await waitUntil { f.reader.samples >= 2 && f.service.requests.contains(.status) }
         #expect(f.service.applyCount == 1)
         #expect(f.store.displayPolicies.isEmpty)
-        #expect(f.driver.value.fans[0].mode == .automatic)
+        #expect(f.driver.value.fans[0].mode == (thermal ? .automatic : .fixed))
+        if !thermal { #expect(f.driver.value.fans[0].target == 5_000) }
     }
 
     @Test func explicitAutomaticAfterTimeoutDoesNotResumePreviousPolicy() async throws {
@@ -637,7 +829,7 @@ struct LifecycleTests {
         let f = try Fixture()
         defer { f.close() }
         try await f.store.apply([f.policy])
-        f.service.session.tick(uptime: ProcessInfo.processInfo.systemUptime + 16, now: Date())
+        f.service.session.disconnected(client: f.service.client)
         f.service.failApply = true
         f.store.start()
         try await waitUntil { f.store.alertMessage != nil }
@@ -703,7 +895,8 @@ struct LifecycleTests {
         try await f.store.apply([f.policy])
         f.reader.stale = true
         f.store.suspend(); f.store.resume()
-        try await waitUntil(timeout: 8) { f.store.alertMessage != nil }
+        // 三个独立样本跨越多个两秒周期，预留并发测试调度余量。
+        try await waitUntil(timeout: 12) { f.store.alertMessage != nil }
         #expect(f.service.applyCount == 1)
         #expect(f.driver.value.fans[0].mode == .automatic)
         f.reader.stale = false
@@ -725,7 +918,7 @@ struct LifecycleTests {
         #expect(f.store.alertMessage == nil && !f.store.recoveryUnconfirmed)
         #expect(f.store.activePresetName == preset.name)
         #expect(f.service.session.status.policies == [f.policy])
-        try await waitUntil { f.service.requests.filter { $0 == .heartbeat }.count >= 2 }
+        try await waitUntil { f.service.requests.filter { $0 == .status }.count >= 2 }
         #expect(f.service.applyCount == 3)
     }
 
@@ -745,7 +938,7 @@ struct LifecycleTests {
         #expect(f.service.applyCount == 4)
     }
 
-    @Test func repeatedHeartbeatDoesNotExhaustWakeReadinessOnTheSameStaleSample() async throws {
+    @Test func statusPollingDoesNotExhaustWakeReadinessOnTheSameStaleSample() async throws {
         let f = try Fixture()
         defer { f.close() }
         try await f.store.apply([f.policy])
@@ -783,17 +976,20 @@ struct LifecycleTests {
         if appliedBeforeTimeout { f.service.timeoutsAfterApply = 1 }
         else { f.service.timeoutsBeforeApply = 1 }
         f.store.suspend(); f.store.resume()
-        try await waitUntil(timeout: 8) { f.service.applyCount == 3 && !f.store.controlPending }
+        let timedOut: Bool = if case .timeout = failure { true } else { false }
+        let expectedApplies = appliedBeforeTimeout && timedOut ? 2 : 3
+        try await waitUntil(timeout: 8) { f.service.applyCount == expectedApplies && !f.store.controlPending && !f.store.recoveryUnconfirmed }
         let applies = f.service.requests.indices.filter { f.service.requests[$0] == .apply }
-        #expect(f.service.requests[(applies[1] + 1)..<applies[2]].contains(.status))
-        #expect(f.service.disconnects == 1)
-        #expect(f.driver.restores == (appliedBeforeTimeout ? 2 : 1))
+        if expectedApplies == 3 { #expect(f.service.requests[(applies[1] + 1)..<applies[2]].contains(.status)) }
+        else { #expect(f.service.requests[(applies[1] + 1)...].contains(.status)) }
+        #expect(f.service.disconnects == (timedOut ? 0 : 1))
+        #expect(f.driver.restores == (appliedBeforeTimeout && !timedOut ? 2 : 1))
         #expect(f.store.alertMessage == nil && !f.store.recoveryUnconfirmed)
         #expect(f.store.activePresetName == preset.name)
         #expect(f.store.displayPolicies == [f.policy])
         #expect(f.service.session.status.policies == [f.policy])
-        try await waitUntil { f.service.requests.filter { $0 == .heartbeat }.count >= 2 }
-        #expect(f.service.applyCount == 3)
+        try await waitUntil { f.service.requests.filter { $0 == .status }.count >= 2 }
+        #expect(f.service.applyCount == expectedApplies)
     }
 
     @Test func wakeTransportTimeoutStopsAfterThreeAttempts() async throws {
@@ -815,7 +1011,10 @@ struct LifecycleTests {
         defer { f.close() }
         try await f.store.apply([f.policy])
         f.service.timeoutsAfterApply = 1
-        f.service.onApplyTimeout = { f.driver.failRestore = true }
+        f.service.onApplyTimeout = {
+            f.driver.failRestore = true
+            f.service.session.disconnected(client: f.service.client)
+        }
         f.store.suspend(); f.store.resume()
         try await waitUntil { f.service.session.status.recoveryBlocked }
         let checks = f.service.requests.filter { $0 == .status }.count
@@ -843,7 +1042,7 @@ struct LifecycleTests {
         }
         f.store.suspend(); f.store.resume()
         if blockedRecovery {
-            try await waitUntil { f.service.disconnects == 1 }
+            try await waitUntil { f.service.session.status.recoveryBlocked }
             #expect(f.service.session.status.recoveryBlocked)
             f.driver.failRestore = false
             f.service.session.tick(uptime: ProcessInfo.processInfo.systemUptime, now: Date())

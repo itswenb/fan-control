@@ -39,6 +39,9 @@ final class HelperClient: ControlServiceConnection {
     private var connectionID: UUID?
     private var pending: [UUID: CheckedContinuation<HelperReply, any Error>] = [:]
     private var timeouts: [UUID: Task<Void, Never>] = [:]
+    private var pendingReads: [HelperRequest.Operation: UUID] = [:]
+    private var pendingFanMutations = Set<UUID>()
+    private var fanIntentSequence: UInt64 = 0
     var onDisconnect: (() -> Void)?
     var bundled: Bool {
         Bundle.main.url(forResource: "FanControlHelper", withExtension: nil, subdirectory: "../Library/HelperTools") != nil ||
@@ -120,22 +123,38 @@ final class HelperClient: ControlServiceConnection {
         }
     }
 
-    func request(_ request: HelperRequest) async throws -> HelperReply {
+    func request(_ original: HelperRequest) async throws -> HelperReply {
+        var prepared = original
+        if !pendingFanMutations.isEmpty && prepared.operation == .apply {
+            throw HelperClientError.timeout
+        }
+        let fanMutation = prepared.operation == .apply || prepared.operation == .restore
+        if fanMutation {
+            fanIntentSequence &+= 1
+            prepared.fanIntentSequence = fanIntentSequence
+        }
+        let request = prepared
+        let singleFlight = request.operation == .status || request.operation == .sleepStatus || request.operation == .sleepDiagnostics
+        let keepConnection = singleFlight || request.operation == .sleepHeartbeat || fanMutation
+        if singleFlight, pendingReads[request.operation] != nil { throw HelperClientError.stateUnavailable }
         let data = try JSONEncoder().encode(request)
         let connection = try connect()
         guard let connectionID else { throw HelperClientError.disconnected }
         let id = UUID()
         let timeout: TimeInterval = request.operation == .apply ? 30 :
-            (request.operation == .heartbeat || request.operation == .sleepHeartbeat ? 15 : 5)
+            (request.operation == .sleepHeartbeat ? 15 : 5)
         let deadline = RequestDeadline(deadline: ProcessInfo.processInfo.systemUptime + timeout)
         let response: HelperReply = try await withCheckedThrowingContinuation { continuation in
             pending[id] = continuation
+            if singleFlight { pendingReads[request.operation] = id }
+            if fanMutation { pendingFanMutations.insert(id) }
             timeouts[id] = Task { [weak self] in
                 do { try await Task.sleep(for: .seconds(timeout)) } catch { return }
                 guard self?.pending[id] != nil else { return }
                 guard !deadline.hasTimelyReply else { return }
                 self?.diagnostics?.event("xpc", "request.timeout", "operation=\(request.operation.rawValue) connection=\(connectionID)", error: true)
-                self?.lostConnection(id: connectionID, error: HelperClientError.timeout)
+                if keepConnection { self?.finish(id, result: .failure(HelperClientError.timeout)) }
+                else { self?.lostConnection(id: connectionID, error: HelperClientError.timeout) }
             }
             // XPC 在自己的连接队列同步回调，闭包必须非隔离，否则 @MainActor 推断会在
             // 回调入口触发 Swift 并发执行器断言(brk 1)。用 @Sendable 强制非隔离入口，
@@ -146,28 +165,36 @@ final class HelperClient: ControlServiceConnection {
             remote.request(data) { @Sendable [weak self] response in
                 let timely = deadline.received(at: ProcessInfo.processInfo.systemUptime)
                 Task { @MainActor in
+                    if self?.pendingReads[request.operation] == id { self?.pendingReads.removeValue(forKey: request.operation) }
+                    self?.pendingFanMutations.remove(id)
                     guard let self, self.connectionID == connectionID, self.pending[id] != nil else { return }
                     guard timely else {
                         self.diagnostics?.event("xpc", "request.timeout", "operation=\(request.operation.rawValue) connection=\(connectionID)", error: true)
-                        self.lostConnection(id: connectionID, error: HelperClientError.timeout)
+                        if keepConnection { self.finish(id, result: .failure(HelperClientError.timeout)) }
+                        else { self.lostConnection(id: connectionID, error: HelperClientError.timeout) }
                         return
                     }
                     do {
-                        guard response.count <= 65_536 else { throw ControlError.invalidConfiguration }
-                        let value = try JSONDecoder().decode(HelperReply.self, from: response)
+                        guard response.count <= 65_536,
+                              let value = try? JSONDecoder().decode(HelperReply.self, from: response) else {
+                            throw HelperClientError.invalidResponse
+                        }
                         guard value.version == HelperConstants.protocolVersion else {
                             self.diagnostics?.event("xpc", "protocol.mismatch", "received=\(value.version) expected=\(HelperConstants.protocolVersion)", error: true)
-                            throw ControlError.invalidConfiguration
+                            throw HelperClientError.protocolMismatch(expected: HelperConstants.protocolVersion, received: value.version)
                         }
                         self.finish(id, result: .success(value))
                     } catch { self.lostConnection(id: connectionID, error: error) }
                 }
             }
         }
+        if response.stateUnavailable == true { throw HelperClientError.stateUnavailable }
+        if request.operation == .sleepHeartbeat && response.sleepStatus == nil { throw HelperClientError.stateUnavailable }
         if let error = response.error {
             if request.operation.isSleepOperation { diagnostics?.event("xpc", "remote.error", "operation=\(request.operation.rawValue) message=\(error)", error: true) }
             if request.operation == .apply, response.readingsNotReady == true { throw HelperClientError.readingsNotReady }
             if request.operation == .apply, response.confirmedWriteStale == true { throw HelperClientError.confirmedWriteStale }
+            if request.operation == .apply, response.controlSampleExpired == true { throw HelperClientError.controlSampleExpired }
             throw HelperClientError.remote(error)
         }
         return response
@@ -203,6 +230,8 @@ final class HelperClient: ControlServiceConnection {
         let previous = connection
         connection = nil
         connectionID = nil
+        pendingReads.removeAll()
+        pendingFanMutations.removeAll()
         previous?.invalidationHandler = nil
         previous?.interruptionHandler = nil
         previous?.invalidate()
@@ -213,14 +242,31 @@ final class HelperClient: ControlServiceConnection {
 }
 
 enum HelperClientError: Error, LocalizedError {
-    case timeout, disconnected, remote(String), readingsNotReady, confirmedWriteStale
+    case timeout, stateUnavailable, disconnected, invalidResponse, protocolMismatch(expected: Int, received: Int)
+    case remote(String), readingsNotReady, confirmedWriteStale, controlSampleExpired
+    var isUnconfirmedStatus: Bool {
+        switch self {
+        case .timeout, .stateUnavailable: true
+        default: false
+        }
+    }
+    var requiresSamplingRecovery: Bool {
+        switch self {
+        case .confirmedWriteStale, .controlSampleExpired: true
+        default: false
+        }
+    }
     var errorDescription: String? {
         switch self {
         case .timeout: "控制服务响应超时，硬件状态未确认。"
+        case .stateUnavailable: "服务尚无新的确认状态，正在等待控制周期完成。"
         case .disconnected: "控制服务连接中断，等待服务恢复系统控制。"
+        case .invalidResponse: "控制服务返回了无法读取的状态。"
+        case .protocolMismatch(let expected, let received): "控制服务协议版本不匹配（需要 \(expected)，收到 \(received)）。"
         case .remote(let message): message
         case .readingsNotReady: SessionError.readingsNotReady.localizedDescription
         case .confirmedWriteStale: SessionError.confirmedWriteStale.localizedDescription
+        case .controlSampleExpired: SessionError.controlSampleExpired.localizedDescription
         }
     }
 }

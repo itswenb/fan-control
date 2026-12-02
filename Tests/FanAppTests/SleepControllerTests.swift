@@ -23,16 +23,19 @@ private final class FakeSleepService: ControlServiceConnection {
     var failAfterEnable = false
     var failDisable = false
     var heartbeats = 0
+    var unavailableHeartbeats = 0
     var recoveryReason: SleepRecoveryReason?
     var holdEnable = false
     var enableContinuation: CheckedContinuation<Void, Never>?
     var operations: [HelperRequest.Operation] = []
+    var onRequest: ((HelperRequest.Operation) -> Void)?
     let client = UUID()
     func register() async throws { installed = true }
     func unregister(connectionFailed: Bool) async throws { installed = false }
     func disconnect() { active = false; recoveryReason = .disconnected; onDisconnect?() }
     func request(_ request: HelperRequest) async throws -> HelperReply {
         operations.append(request.operation)
+        onRequest?(request.operation)
         switch request.operation {
         case .sleepEnable:
             if holdEnable { await withCheckedContinuation { enableContinuation = $0 } }
@@ -44,7 +47,9 @@ private final class FakeSleepService: ControlServiceConnection {
             if ownedByAnotherClient { throw SleepInhibitionError.busy }
             if failDisable { throw HelperClientError.timeout }
             active = false
-        case .sleepHeartbeat: heartbeats += 1
+        case .sleepHeartbeat:
+            heartbeats += 1
+            if unavailableHeartbeats > 0 { unavailableHeartbeats -= 1; throw HelperClientError.stateUnavailable }
         default: break
         }
         var reply = HelperReply(available: false)
@@ -63,7 +68,122 @@ private actor EmptyHardware: HardwareSampling {
 }
 
 @MainActor
+private final class FakeIdleSleepAssertions {
+    var events: [String] = []
+    var failAcquire = false
+
+    var driver: IdleSleepAssertion {
+        IdleSleepAssertion(acquire: {
+            self.events.append("acquire")
+            if self.failAcquire { throw SleepInhibitionError.unavailable }
+            return 42
+        }, release: { id in
+            self.events.append("release \(id)")
+        })
+    }
+}
+
+@MainActor
 struct SleepControllerTests {
+    @Test func keepAwakeWorksWithoutHelperAndReleasesOnStop() async throws {
+        let service = FakeSleepService(), idle = FakeIdleSleepAssertions()
+        service.installed = false
+        service.bundled = false
+        try await withStore(service: service, idle: idle) { store in
+            await store.setSleepMode(.keepAwake)
+            await store.setSleepMode(.keepAwake)
+            service.disconnect()
+            store.suspend()
+            store.resume()
+            #expect(store.sleepMode == .keepAwake)
+            #expect(!service.installed && service.operations.isEmpty)
+            #expect(idle.events == ["acquire"])
+
+            await store.setSleepMode(.off)
+            #expect(store.sleepMode == .off)
+            await store.setSleepMode(.keepAwake)
+            store.stop()
+            #expect(store.sleepMode == .off)
+            #expect(idle.events == ["acquire", "release 42", "acquire", "release 42"])
+        }
+    }
+
+    @Test func keepAwakeAndClosedLidAreMutuallyExclusive() async throws {
+        let service = FakeSleepService(), idle = FakeIdleSleepAssertions()
+        service.onRequest = { operation in
+            if operation == .sleepEnable || operation == .sleepDisable {
+                #expect(idle.events.last == "release 42")
+            }
+        }
+        try await withStore(service: service, idle: idle) { store in
+            await store.setSleepMode(.keepAwake)
+            await store.setSleepMode(.includingClosedLid)
+            #expect(store.sleepMode == .includingClosedLid && service.active)
+            #expect(idle.events == ["acquire", "release 42"])
+
+            service.failDisable = true
+            await store.setSleepMode(.keepAwake)
+            #expect(store.sleepMode == .includingClosedLid && service.active)
+            #expect(idle.events == ["acquire", "release 42"])
+            #expect(store.sleepActionError != nil)
+
+            service.failDisable = false
+            await store.setSleepMode(.keepAwake)
+            #expect(store.sleepMode == .keepAwake && !service.active)
+            #expect(idle.events == ["acquire", "release 42", "acquire"])
+        }
+    }
+
+    @Test func rejectedClosedLidAttemptRestoresKeepAwakeAfterCompensation() async throws {
+        let service = FakeSleepService(), idle = FakeIdleSleepAssertions()
+        service.failAfterEnable = true
+        try await withStore(service: service, idle: idle) { store in
+            await store.setSleepMode(.keepAwake)
+            await store.setSleepMode(.includingClosedLid)
+            #expect(store.sleepMode == .keepAwake && !service.active)
+            #expect(store.sleepActionError != nil)
+            #expect(service.operations == [.sleepEnable, .sleepDisable])
+            #expect(idle.events == ["acquire", "release 42", "acquire"])
+        }
+    }
+
+    @Test func failedIdleAssertionDoesNotClaimKeepAwake() async throws {
+        let service = FakeSleepService(), idle = FakeIdleSleepAssertions()
+        idle.failAcquire = true
+        try await withStore(service: service, idle: idle) { store in
+            await store.setSleepMode(.keepAwake)
+            #expect(store.sleepMode == .off)
+            #expect(store.sleepActionError != nil && service.operations.isEmpty)
+        }
+    }
+
+    private func withStore(service: FakeSleepService, idle: FakeIdleSleepAssertions,
+                           run: (AppStore) async throws -> Void) async throws {
+        let suite = "SleepControllerTests." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = AppStore(defaults: defaults, storageDirectory: directory, reader: EmptyHardware(),
+                             helper: service, sleepLights: FakeSleepLights(), idleSleepAssertion: idle.driver)
+        defer {
+            store.stop()
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        try await run(store)
+    }
+
+    @Test func absentFreshStatusDoesNotDisableOrReconnectSleepSession() async throws {
+        let service = FakeSleepService(), lights = FakeSleepLights()
+        let controller = SleepInhibitionController(helper: service, lights: lights)
+        try await controller.setEnabled(true)
+        service.unavailableHeartbeats = 1
+        controller.start()
+        defer { controller.stop() }
+        try await waitUntil { service.heartbeats >= 1 }
+        #expect(service.active && !service.operations.contains(.sleepDisable))
+        #expect(controller.message?.contains("等待服务响应") == true)
+    }
+
     private func waitUntil(_ condition: () -> Bool) async throws {
         for _ in 0..<100 {
             if condition() { return }

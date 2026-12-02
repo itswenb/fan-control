@@ -5,10 +5,12 @@ import Testing
 private final class MemoryJournal: ControlJournal {
     var fans = Set<String>()
     var failSave = false
+    var onSave: (() -> Void)?
     func load() throws -> Set<String> { fans }
     func save(_ fans: Set<String>) throws {
         if failSave { throw CocoaError(.fileWriteOutOfSpace) }
         self.fans = fans
+        onSave?()
     }
 }
 
@@ -47,6 +49,339 @@ private final class FakeDriver: FanControlDriver {
 }
 
 struct SessionTests {
+    @Test func migratedEmptyJournalWithAnotherModelStartsWithoutRestoringFans() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let original = Data(#"{"version":1,"model":"MacBookPro18,3","fans":[]}"#.utf8)
+        try original.write(to: url)
+        let driver = FakeDriver(now: Date())
+        let journal = RecoveryJournal(model: "Mac17,13", url: url)
+
+        let session = try ControlSession(driver: driver, journal: journal)
+
+        #expect(!session.status.recoveryBlocked && driver.restores.isEmpty)
+        #expect(try Data(contentsOf: url) == original)
+    }
+
+    @Test func journalFromCurrentModelRestoresOnlyRecordedFansOnStartup() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let original = Data(#"{"version":1,"model":"Mac17,13","fans":["F1"]}"#.utf8)
+        try original.write(to: url)
+        let driver = FakeDriver(now: Date())
+        let journal = RecoveryJournal(model: "Mac17,13", url: url)
+
+        let session = try ControlSession(driver: driver, journal: journal)
+
+        #expect(session.status.recoveryReason == .serviceRestarted && !session.status.recoveryBlocked)
+        #expect(driver.restores == ["F1"] && driver.writes.isEmpty)
+        #expect(try journal.load().isEmpty)
+    }
+
+    @Test(arguments: [
+        #"{"version":1,"model":"MacBookPro18,3","fans":["F0"]}"#,
+        #"{"version":2,"model":"MacBookPro18,3","fans":[]}"#,
+        #"{"version":1,"model":"","fans":[]}"#,
+        #"{"version":1,"model":"Mac17,13","fans":["wrong"]}"#
+    ])
+    func invalidRecoveryJournalStillBlocksStartup(record: String) throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let original = Data(record.utf8)
+        try original.write(to: url)
+        let driver = FakeDriver(now: Date())
+        let journal = RecoveryJournal(model: "Mac17,13", url: url)
+
+        #expect(throws: ControlError.invalidConfiguration) { try ControlSession(driver: driver, journal: journal) }
+        #expect(driver.restores.isEmpty)
+        #expect(try Data(contentsOf: url) == original)
+    }
+
+    @Test func closedConnectionDoesNotPreventPendingAutomaticRecoveryRetries() throws {
+        let now = Date(), driver = FakeDriver(now: now), client = UUID(), journal = MemoryJournal()
+        let session = try ControlSession(driver: driver, journal: journal)
+        try session.apply([FanPolicy(fanID: "F0", mode: .fixed, rpm: 3_000)], client: client, uptime: 10, now: now)
+        driver.failRestore = "F0"
+        session.disconnected(client: client)
+        #expect(session.status.recoveryBlocked)
+        driver.failRestore = nil
+        session.tick(uptime: 11, now: now, ownerConnected: { false })
+        #expect(!session.status.recoveryBlocked && journal.fans.isEmpty)
+        #expect(session.status.owner == nil && session.status.intentOwner == nil)
+    }
+
+    @Test func switchingPolicyAfterTemporaryPreflightDelayDoesNotNeedGUIResubmission() throws {
+        let now = Date(), driver = FakeDriver(now: now), client = UUID()
+        let session = try ControlSession(driver: driver, journal: MemoryJournal(), uptimeClock: { 0 })
+        try session.apply([FanPolicy(fanID: "F0", mode: .fixed, rpm: 3_000)], client: client, uptime: 10, now: now)
+        driver.onSnapshot = { _ in throw ControlError.samplingInterrupted }
+        let desired = [FanPolicy(fanID: "F0", mode: .fixed, rpm: 4_000)]
+        #expect(throws: SessionError.readingsNotReady) {
+            try session.apply(desired, client: client, uptime: 11, now: now)
+        }
+        driver.onSnapshot = nil
+        session.tick(uptime: 12, now: now)
+        #expect(session.status.policies == desired && driver.value.fans[0].target == 4_000)
+    }
+
+    @Test func serviceUpdatesSensorPolicyAfterFiveMinutesWithoutGUIMessages() throws {
+        let start = Date(), driver = FakeDriver(now: start), client = UUID()
+        var now = start
+        let session = try ControlSession(driver: driver, journal: MemoryJournal(), clock: { now })
+        let policy = FanPolicy(fanID: "F0", mode: .sensor, sensorID: "T0", low: 40, high: 80)
+        try session.apply([policy], temperatureSources: ControlTemperatureSource.resolve([policy], in: driver.value),
+                          client: client, uptime: 10, now: now)
+        now = start.addingTimeInterval(300)
+        driver.value.sensors[0].celsius = 90; driver.value.sensors[0].sampledAt = now
+        driver.value.timestamp = now
+        session.tick(uptime: 310, now: now)
+        #expect(session.status.owner == client && session.status.intentOwner == client)
+        #expect(driver.value.fans[0].target == 6_000 && driver.restores.isEmpty)
+    }
+
+    @Test func serviceRetriesSamplingWithoutGUIAndUserAutomaticCancelsPendingIntent() throws {
+        let start = Date(), driver = FakeDriver(now: start), journal = MemoryJournal(), client = UUID()
+        var now = start
+        let session = try ControlSession(driver: driver, journal: journal, clock: { now }, uptimeClock: { 0 })
+        let policy = FanPolicy(fanID: "F0", mode: .sensor, sensorID: "T0", low: 40, high: 80)
+        let sources = try ControlTemperatureSource.resolve([policy], in: driver.value)
+        journal.onSave = { now = start.addingTimeInterval(4) }
+        #expect(throws: SessionError.controlSampleExpired) {
+            try session.apply([policy], temperatureSources: sources, client: client, uptime: 10, now: start)
+        }
+        #expect(session.status.owner == nil && session.status.intentOwner == client)
+        journal.onSave = nil
+        driver.onSnapshot = { _ in throw ControlError.samplingInterrupted }
+        for uptime in [11.0, 13, 17, 25] { session.tick(uptime: uptime, now: now) }
+        #expect(session.status.intentOwner == client && driver.writes.isEmpty)
+        driver.onSnapshot = nil
+        driver.value.sensors[0].sampledAt = now; driver.value.timestamp = now
+        session.tick(uptime: 41, now: now)
+        #expect(session.status.owner == client && driver.writes == ["F0"])
+        driver.onSnapshot = { _ in throw ControlError.samplingInterrupted }
+        session.tick(uptime: 42, now: now)
+        #expect(session.status.intentOwner == client)
+        try session.release(client: client)
+        driver.onSnapshot = nil
+        driver.writes = []
+        session.tick(uptime: 500, now: now)
+        #expect(session.status.intentOwner == nil && driver.writes.isEmpty)
+    }
+
+    @Test func automaticIntentDuringTickPreventsSecondFanWriteAndAnyLaterResume() throws {
+        let now = Date(), driver = FakeDriver(now: now), client = UUID(), inbox = LeaseHeartbeatInbox()
+        let session = try ControlSession(driver: driver, journal: MemoryJournal())
+        inbox.recordFanIntent(1)
+        let policies = ["F0", "F1"].map { FanPolicy(fanID: $0, mode: .sensor, sensorID: "T0", low: 40, high: 80) }
+        try session.apply(policies, temperatureSources: ControlTemperatureSource.resolve(policies, in: driver.value),
+                          client: client, uptime: 10, now: now)
+        driver.writes = []
+        driver.value.sensors[0].celsius = 90
+        driver.value.sensors[0].sampledAt = now.addingTimeInterval(1)
+        driver.value.timestamp = now.addingTimeInterval(1)
+        driver.onWrite = { id in if id == "F0" { inbox.recordFanIntent(2) } }
+        session.tick(uptime: 11, now: now.addingTimeInterval(1), ownerConnected: { inbox.isCurrentFanIntent(1) })
+        #expect(driver.writes == ["F0"])
+        #expect(session.status.intentOwner == nil && session.status.owner == nil)
+        session.tick(uptime: 500, now: now)
+        #expect(driver.writes == ["F0"] && Set(driver.restores) == ["F0", "F1"])
+    }
+
+    @Test func disconnectedOwnerIsRecoveredEvenWhenTargetDoesNotNeedAnotherWrite() throws {
+        let now = Date(), driver = FakeDriver(now: now), client = UUID()
+        let session = try ControlSession(driver: driver, journal: MemoryJournal())
+        try session.apply([FanPolicy(fanID: "F0", mode: .fixed, rpm: 3_000)], client: client, uptime: 10, now: now)
+        session.tick(uptime: 11, now: now, ownerConnected: { false })
+        #expect(session.status.owner == nil && session.status.intentOwner == nil)
+        #expect(driver.writes == ["F0"] && driver.restores == ["F0"])
+    }
+
+    @Test(arguments: [3.001, 7.3])
+    func sampleAgingDuringJournalSaveNeverWritesAndRemainsResumable(delay: TimeInterval) throws {
+        let start = Date(), driver = FakeDriver(now: start), journal = MemoryJournal(), client = UUID()
+        var now = start
+        let session = try ControlSession(driver: driver, journal: journal, clock: { now })
+        let policies = ["F0", "F1"].map { FanPolicy(fanID: $0, mode: .sensor, sensorID: "T0", low: 40, high: 80) }
+        let sources = try ControlTemperatureSource.resolve(policies, in: driver.value)
+        journal.onSave = { now = start.addingTimeInterval(delay) }
+        #expect(throws: SessionError.controlSampleExpired) {
+            try session.apply(policies, temperatureSources: sources, client: client, uptime: 10, now: start)
+        }
+        #expect(driver.writes.isEmpty)
+        #expect(session.status.recoveryReason == .samplingInterrupted)
+        #expect(session.status.recoveryReason?.permitsAutomaticResume == true)
+        #expect(!session.status.recoveryBlocked && journal.fans.isEmpty)
+        journal.onSave = nil
+        driver.value.sensors[0].sampledAt = now
+        driver.value.timestamp = now
+        try session.apply(policies, temperatureSources: sources, client: client, uptime: 20, now: now)
+        #expect(session.status.owner == client && driver.writes == ["F0", "F1"])
+    }
+
+    @Test func sampleAgingBeforeTickWriteRestoresAutomaticWithoutPermanentlyStoppingPolicy() throws {
+        let start = Date(), driver = FakeDriver(now: start), journal = MemoryJournal(), client = UUID()
+        var now = start
+        let session = try ControlSession(driver: driver, journal: journal, clock: { now })
+        let policy = FanPolicy(fanID: "F0", mode: .sensor, sensorID: "T0", low: 40, high: 80)
+        let sources = try ControlTemperatureSource.resolve([policy], in: driver.value)
+        try session.apply([policy], temperatureSources: sources, client: client, uptime: 10, now: now)
+        driver.writes = []
+        driver.onSnapshot = { _ in now = start.addingTimeInterval(4) }
+        session.tick(uptime: 11, now: start)
+        #expect(driver.writes.isEmpty && driver.restores == ["F0"])
+        #expect(session.status.recoveryReason == .samplingInterrupted && !session.status.recoveryBlocked)
+    }
+
+    @Test func expiredSampleCannotResumeUntilAutomaticRecoveryIsConfirmed() throws {
+        let start = Date(), driver = FakeDriver(now: start), journal = MemoryJournal(), client = UUID()
+        var now = start
+        let session = try ControlSession(driver: driver, journal: journal, clock: { now })
+        let policies = ["F0", "F1"].map { FanPolicy(fanID: $0, mode: .sensor, sensorID: "T0", low: 40, high: 80) }
+        let sources = try ControlTemperatureSource.resolve(policies, in: driver.value)
+        journal.onSave = { now = start.addingTimeInterval(4) }
+        driver.failRestore = "F1"
+        #expect(throws: SessionError.controlSampleExpired) {
+            try session.apply(policies, temperatureSources: sources, client: client, uptime: 10, now: start)
+        }
+        #expect(driver.writes.isEmpty && session.status.recoveryBlocked && journal.fans == ["F1"])
+        #expect(throws: SessionError.recoveryRequired) {
+            try session.apply(policies, temperatureSources: sources, client: client, uptime: 11, now: now)
+        }
+        journal.onSave = nil
+        driver.failRestore = nil
+        session.tick(uptime: 12, now: now)
+        #expect(!session.status.recoveryBlocked && session.status.recoveryReason == .samplingInterrupted)
+    }
+
+    @Test(arguments: [0, 1, 2])
+    func invalidSensorIsNotClassifiedAsAnAgedValidSample(kind: Int) throws {
+        let start = Date(), driver = FakeDriver(now: start), client = UUID()
+        let session = try ControlSession(driver: driver, journal: MemoryJournal(), clock: { start })
+        let policy = FanPolicy(fanID: "F0", mode: .sensor, sensorID: "T0", low: 40, high: 80)
+        let sources = try ControlTemperatureSource.resolve([policy], in: driver.value)
+        try session.apply([policy], temperatureSources: sources, client: client, uptime: 10, now: start)
+        if kind == 0 { driver.value.sensors[0].celsius = nil }
+        if kind == 1 { driver.value.sensors[0].celsius = .nan }
+        if kind == 2 { driver.value.sensors[0].sampledAt = start.addingTimeInterval(10) }
+        session.tick(uptime: 11, now: start)
+        #expect(session.status.recoveryReason == .controlFailure)
+        #expect(session.status.recoveryReason?.permitsAutomaticResume == false)
+    }
+
+    @Test func automaticIntentDuringWritePreventsNextFanWrite() throws {
+        let driver = FakeDriver(now: Date()), journal = MemoryJournal(), client = UUID(), inbox = LeaseHeartbeatInbox()
+        let session = try ControlSession(driver: driver, journal: journal)
+        inbox.recordFanIntent(1)
+        driver.onWrite = { _ in inbox.recordFanIntent(2) }
+        let policies = ["F0", "F1"].map { FanPolicy(fanID: $0, mode: .fixed, rpm: 3_000) }
+        #expect(throws: SessionError.notOwner) {
+            try session.apply(policies, client: client, uptime: 10, now: Date(),
+                              ownerConnected: { inbox.isCurrentFanIntent(1) })
+        }
+        #expect(driver.writes == ["F0"] && Set(driver.restores) == ["F0", "F1"])
+        #expect(session.status.owner == nil && journal.fans.isEmpty)
+    }
+
+    @Test func normalTickDoesNotOverwriteAnExternalTarget() throws {
+        let driver = FakeDriver(now: Date()), journal = MemoryJournal(), client = UUID()
+        let session = try ControlSession(driver: driver, journal: journal)
+        try session.apply([FanPolicy(fanID: "F0", mode: .fixed, rpm: 3_000)], client: client, uptime: 10, now: Date())
+        driver.restores = []
+        driver.value.fans[0].target = 4_500
+        session.tick(uptime: 11, now: Date())
+        #expect(driver.restores.isEmpty)
+        #expect(driver.value.fans[0].target == 4_500)
+        #expect(session.status.owner == nil && session.status.recoveryReason == .controlFailure)
+    }
+
+    @Test func unavailableFanModeDoesNotOverwriteAnUnknownController() throws {
+        let driver = FakeDriver(now: Date()), journal = MemoryJournal(), client = UUID()
+        let session = try ControlSession(driver: driver, journal: journal)
+        try session.apply([FanPolicy(fanID: "F0", mode: .fixed, rpm: 3_000)], client: client, uptime: 10, now: Date())
+        driver.restores = []
+        driver.value.fans[0].mode = nil
+        session.tick(uptime: 11, now: Date())
+        #expect(driver.restores.isEmpty && journal.fans == ["F0"])
+        #expect(session.status.owner == client)
+        driver.value.fans[0].mode = .fixed
+        session.tick(uptime: 12, now: Date())
+        #expect(session.status.owner == client && session.status.message == nil)
+    }
+
+    @Test func repeatedMissingFeedbackReturnsControlToSystemWithoutReplay() throws {
+        let now = Date(), driver = FakeDriver(now: now), journal = MemoryJournal(), client = UUID()
+        let session = try ControlSession(driver: driver, journal: journal)
+        let policy = FanPolicy(fanID: "F0", mode: .fixed, rpm: 3_000)
+        try session.apply([policy], client: client, uptime: 10, now: now)
+        driver.value.fans[0].target = nil
+        for uptime in [11.0, 12.0] { session.tick(uptime: uptime, now: now) }
+        #expect(session.status.owner == client && driver.restores.isEmpty)
+
+        driver.value.fans[0].target = 3_000
+        session.tick(uptime: 13, now: now)
+        driver.value.fans[0].target = nil
+        for uptime in [14.0, 15.0] { session.tick(uptime: uptime, now: now) }
+        #expect(session.status.owner == client && driver.restores.isEmpty)
+        session.tick(uptime: 16, now: now)
+        session.tick(uptime: 45, now: now)
+        #expect(driver.restores == ["F0"] && driver.writes == ["F0"])
+        #expect(session.status.owner == nil && session.status.intentOwner == nil && journal.fans.isEmpty)
+        #expect(session.status.recoveryReason == .controlFailure)
+    }
+
+    @Test(arguments: [0, 1])
+    func missingFeedbackDoesNotConcealExternalTakeover(missing: Int) throws {
+        let now = Date(), driver = FakeDriver(now: now), journal = MemoryJournal(), client = UUID()
+        let session = try ControlSession(driver: driver, journal: journal)
+        let policies = ["F0", "F1"].map { FanPolicy(fanID: $0, mode: .fixed, rpm: 3_000) }
+        try session.apply(policies, client: client, uptime: 10, now: now)
+        driver.value.fans[missing].mode = nil
+        driver.value.fans[1 - missing].target = 4_500
+        session.tick(uptime: 11, now: now)
+        #expect(driver.restores == ["F\(missing)"] && driver.value.fans[1 - missing].target == 4_500)
+        #expect(session.status.owner == nil && session.status.intentOwner == nil && journal.fans.isEmpty)
+    }
+
+    @Test func thermalPressureDuringFailedRecoveryCancelsPendingIntent() throws {
+        let now = Date(), driver = FakeDriver(now: now), journal = MemoryJournal(), client = UUID()
+        let session = try ControlSession(driver: driver, journal: journal, uptimeClock: { 0 })
+        let policy = FanPolicy(fanID: "F0", mode: .sensor, sensorID: "T0", low: 40, high: 80)
+        let sources = try ControlTemperatureSource.resolve([policy], in: driver.value)
+        try session.apply([policy], temperatureSources: sources, client: client, uptime: 10, now: now)
+        driver.onSnapshot = { _ in throw ControlError.samplingInterrupted }
+        driver.failRestore = "F0"
+        session.tick(uptime: 11, now: now)
+        #expect(session.status.recoveryBlocked && session.status.intentOwner == client)
+
+        driver.failRestore = nil
+        driver.onSnapshot = nil
+        session.tick(uptime: 12, now: now, thermalEmergency: true)
+        session.tick(uptime: 13, now: now)
+        #expect(driver.writes == ["F0"] && journal.fans.isEmpty)
+        #expect(session.status.owner == nil && session.status.intentOwner == nil)
+        #expect(session.status.recoveryReason == .thermalEmergency)
+    }
+
+    @Test func changedAverageMembersRetryEvenWhenPolicyIsUnchanged() throws {
+        let now = Date(), driver = FakeDriver(now: now), client = UUID()
+        let session = try ControlSession(driver: driver, journal: MemoryJournal(), uptimeClock: { 0 })
+        let average = SensorCatalog.cpuAverageKey
+        driver.value.sensors = [SensorReading(id: average, name: "CPU", group: .cpu, celsius: 55, sampledAt: now)]
+        let policy = FanPolicy(fanID: "F0", mode: .sensor, sensorID: average, low: 40, high: 80)
+        let original = [ControlTemperatureSource(id: average, group: .cpu, keys: ["Tp01"])]
+        let replacement = [ControlTemperatureSource(id: average, group: .cpu, keys: ["Tp01", "Tp02"])]
+        try session.apply([policy], temperatureSources: original, client: client, uptime: 10, now: now)
+        driver.onSnapshot = { if $0 == replacement { throw ControlError.samplingInterrupted } }
+        #expect(throws: SessionError.readingsNotReady) {
+            try session.apply([policy], temperatureSources: replacement, client: client, uptime: 11, now: now)
+        }
+        driver.onSnapshot = nil
+        session.tick(uptime: 12, now: now)
+        session.tick(uptime: 13, now: now)
+        #expect(driver.requestedSources.suffix(3) == [original, replacement, replacement])
+        #expect(session.status.owner == client)
+    }
+
     @Test func externalTakeoverPreventsMaximumFallbackAndAutomaticResume() throws {
         let driver = FakeDriver(now: Date()), journal = MemoryJournal(), client = UUID()
         let session = try ControlSession(driver: driver, journal: journal)
@@ -58,7 +393,6 @@ struct SessionTests {
             if !sources.isEmpty { throw ControlError.samplingInterrupted }
             driver.value.fans[0].target = 4_000
         }
-        session.heartbeat(client: client, uptime: 11)
         session.tick(uptime: 11, now: Date())
         #expect(driver.writes.isEmpty && journal.fans.isEmpty)
         #expect(session.status.owner == nil && session.status.recoveryReason == .controlFailure)
@@ -74,7 +408,6 @@ struct SessionTests {
         driver.writes = []
         driver.failWrite = "F1"
         driver.onSnapshot = { sources in if !sources.isEmpty { throw ControlError.samplingInterrupted } }
-        session.heartbeat(client: client, uptime: 11)
         session.tick(uptime: 11, now: Date())
         #expect(driver.writes == ["F0", "F1"])
         #expect(Set(driver.restores) == ["F0", "F1"] && journal.fans.isEmpty)
@@ -91,24 +424,21 @@ struct SessionTests {
         driver.writes = []
         driver.onSnapshot = { sources in if !sources.isEmpty { throw ControlError.samplingInterrupted } }
         driver.onWrite = { _ in connected = false }
-        session.heartbeat(client: client, uptime: 11)
         session.tick(uptime: 11, now: Date(), ownerConnected: { connected })
         #expect(driver.writes == ["F0"])
         #expect(Set(driver.restores) == ["F0", "F1"] && journal.fans.isEmpty)
         #expect(session.status.owner == nil && session.status.recoveryReason == .disconnected)
     }
 
-    @Test func queuedOlderHeartbeatDoesNotUndoNewerArrivalOrPreventExpiry() throws {
-        let driver = FakeDriver(now: Date()), client = UUID(), inbox = LeaseHeartbeatInbox()
+    @Test func connectedServiceKeepsFixedPolicyWithoutGUIRequests() throws {
+        let driver = FakeDriver(now: Date()), client = UUID()
         let session = try ControlSession(driver: driver, journal: MemoryJournal())
         try session.apply([FanPolicy(fanID: "F0", mode: .fixed, rpm: 2_000)], client: client, uptime: 10, now: Date())
-        inbox.record(.fan, at: 14)
-        session.heartbeat(client: client, uptime: try #require(inbox.latest(.fan)))
-        session.heartbeat(client: client, uptime: 11)
         session.tick(uptime: 18.9, now: Date())
         #expect(session.status.owner == client)
         session.tick(uptime: 29.1, now: Date())
-        #expect(session.status.owner == nil && session.status.recoveryReason == .heartbeatExpired)
+        #expect(session.status.owner == client && session.status.recoveryReason == nil)
+        #expect(driver.writes == ["F0"] && driver.restores.isEmpty)
     }
 
     @Test func slowWriteNeverAppliesAnotherFansStaleTemperature() async throws {
@@ -135,7 +465,8 @@ struct SessionTests {
         #expect(result.4)
     }
 
-    @Test func confirmedSlowWriteRestoresBothFansAndAllowsFreshRetry() throws {
+    @Test(arguments: [7.3, 25.54])
+    func confirmedSlowWriteRestoresBothFansAndAllowsFreshRetry(delay: TimeInterval) throws {
         let start = Date(), driver = FakeDriver(now: start), journal = MemoryJournal(), client = UUID()
         var now = start
         let session = try ControlSession(driver: driver, journal: journal, clock: { now })
@@ -146,8 +477,7 @@ struct SessionTests {
         driver.value.sensors[0].celsius = 75
         now = start.addingTimeInterval(1)
         driver.value.sensors[0].sampledAt = now; driver.value.timestamp = now
-        driver.onWrite = { _ in now = start.addingTimeInterval(8.3) }
-        session.heartbeat(client: client, uptime: 11)
+        driver.onWrite = { _ in now = start.addingTimeInterval(1 + delay) }
         session.tick(uptime: 11, now: now)
         #expect(driver.writes == ["F0"])
         #expect(Set(driver.restores) == ["F0", "F1"] && journal.fans.isEmpty)
@@ -170,7 +500,9 @@ struct SessionTests {
         now = start.addingTimeInterval(1)
         driver.value.sensors[0].sampledAt = now; driver.value.timestamp = now
         driver.onWrite = { _ in now = start.addingTimeInterval(8.3) }
-        session.heartbeat(client: client, uptime: 11)
+        driver.onSnapshot = { sources in
+            if sources.isEmpty { driver.value.fans[0].controlSampledAt = now }
+        }
         session.tick(uptime: 11, now: now)
         #expect(session.status.owner == client && driver.restores.isEmpty)
         #expect(driver.value.fans[0].target == 6_000 && session.status.message?.contains("全速") == true)
@@ -189,7 +521,6 @@ struct SessionTests {
         now = start.addingTimeInterval(1)
         driver.value.sensors[0].sampledAt = now; driver.value.timestamp = now
         driver.onWrite = { _ in now = start.addingTimeInterval(8.3) }
-        session.heartbeat(client: client, uptime: 11)
         session.tick(uptime: 11, now: now)
         #expect(session.status.recoveryReason == .controlFailure && session.status.recoveryReason?.permitsAutomaticResume == false)
     }
@@ -232,7 +563,6 @@ struct SessionTests {
                 journal.failSave = journalFails
             }
         }
-        session.heartbeat(client: client, uptime: 11)
         session.tick(uptime: 11, now: now)
         #expect(driver.restores.isEmpty && driver.value.fans[0].target == 4_000)
         #expect(session.status.recoveryReason == .controlFailure)
@@ -253,7 +583,6 @@ struct SessionTests {
         #expect(throws: ControlError.missingSensor) { try session.apply([policy], client: client, uptime: 10, now: now) }
         #expect(driver.requestedSources.isEmpty && driver.writes.isEmpty)
         try session.apply([policy], temperatureSources: sources, client: client, uptime: 10, now: now)
-        session.heartbeat(client: client, uptime: 11)
         session.tick(uptime: 11, now: now.addingTimeInterval(1))
         #expect(driver.requestedSources == [sources, sources])
         #expect(driver.writes == ["F0"])
@@ -326,18 +655,17 @@ struct SessionTests {
         let policies = [FanPolicy(fanID: "F0", mode: .fixed, rpm: 3_000)]
         try session.apply(policies, client: client, uptime: 10, now: now)
         #expect(throws: (any Error).self) { try session.apply(policies, client: UUID(), uptime: 11, now: now) }
-        session.tick(uptime: 26, now: now.addingTimeInterval(16))
+        session.tick(uptime: 26, now: now.addingTimeInterval(16), ownerConnected: { false })
         #expect(session.status.owner == nil)
         #expect(driver.restores == ["F0"])
-        #expect(session.status.recoveryReason == .heartbeatExpired)
+        #expect(session.status.recoveryReason == .disconnected)
     }
 
     @Test(arguments: [3.001, 3.5, 10.0])
-    func delayedFixedCheckKeepsConfirmedPolicyWhenHeartbeatIsAlive(gap: Double) throws {
+    func delayedFixedCheckKeepsConfirmedPolicyWhileConnected(gap: Double) throws {
         let now = Date(), driver = FakeDriver(now: Date()), client = UUID()
         let session = try ControlSession(driver: driver, journal: MemoryJournal())
         try session.apply([FanPolicy(fanID: "F0", mode: .fixed, rpm: 3_000)], client: client, uptime: 10, now: now)
-        session.heartbeat(client: client, uptime: 10 + gap)
         session.tick(uptime: 10 + gap, now: now.addingTimeInterval(gap))
         #expect(session.status.recoveryReason == nil)
         #expect(session.status.owner == client)
@@ -355,7 +683,6 @@ struct SessionTests {
         driver.value.sensors[0].celsius = 75
         driver.value.sensors[0].sampledAt = resumedAt
         driver.value.timestamp = resumedAt
-        session.heartbeat(client: client, uptime: 13.5)
         session.tick(uptime: 13.5, now: resumedAt)
         #expect(session.status.owner == client)
         #expect(session.status.recoveryReason == nil)
@@ -369,11 +696,10 @@ struct SessionTests {
         let session = try ControlSession(driver: driver, journal: MemoryJournal())
         try session.apply([FanPolicy(fanID: "F0", mode: .fixed, rpm: 3_000)], client: client, uptime: 10, now: now)
         if !thermal { driver.value.fans[0].target = 4_000 }
-        session.heartbeat(client: client, uptime: 13.5)
         session.tick(uptime: 13.5, now: now.addingTimeInterval(3.5), thermalEmergency: thermal)
         #expect(session.status.owner == nil)
         #expect(session.status.recoveryReason == (thermal ? .thermalEmergency : .controlFailure))
-        #expect(driver.restores == ["F0"])
+        #expect(driver.restores == (thermal ? ["F0"] : []))
         #expect(driver.writes == ["F0"])
     }
 
@@ -381,14 +707,12 @@ struct SessionTests {
         let now = Date(), driver = FakeDriver(now: Date()), client = UUID()
         let session = try ControlSession(driver: driver, journal: MemoryJournal())
         try session.apply([FanPolicy(fanID: "F0", mode: .fixed, rpm: 3_000)], client: client, uptime: 10, now: now)
-        session.heartbeat(client: client, uptime: 11)
         session.tick(uptime: 11, now: now.addingTimeInterval(1))
         #expect(driver.writes == ["F0"])
         driver.value.fans[0].target = 4_000
-        session.heartbeat(client: client, uptime: 12)
         session.tick(uptime: 12, now: now.addingTimeInterval(2))
         #expect(driver.writes == ["F0"])
-        #expect(driver.restores == ["F0"])
+        #expect(driver.restores.isEmpty)
         #expect(session.status.recoveryReason == .controlFailure)
     }
 
@@ -400,10 +724,10 @@ struct SessionTests {
         driver.failRestore = "F0"
         if !thermal { driver.value.fans[0].target = 4_000 }
         session.tick(uptime: 11, now: now, thermalEmergency: thermal)
-        #expect(session.status.recoveryBlocked)
+        #expect(session.status.recoveryBlocked == thermal)
         session.disconnected(client: client)
         #expect(session.status.recoveryReason == (thermal ? .thermalEmergency : .controlFailure))
-        #expect(driver.restores == ["F0"])
+        #expect(driver.restores == (thermal ? ["F0"] : []))
         driver.failRestore = nil
         session.tick(uptime: 12, now: now)
         #expect(!session.status.recoveryBlocked && session.status.owner == nil)
@@ -439,20 +763,21 @@ struct SessionTests {
         #expect(journal.fans.isEmpty)
     }
 
-    @Test func restartRecoversJournalAndStaleSensorStopsPolicy() throws {
+    @Test func restartRecoversJournalAndAgedSensorAllowsSafeResampling() throws {
         let now = Date(), driver = FakeDriver(now: Date()), journal = MemoryJournal(), client = UUID()
         journal.fans = ["F1"]
         let session = try ControlSession(driver: driver, journal: journal)
+        #expect(session.status.recoveryReason == .serviceRestarted)
+        #expect(session.status.recoveryReason?.permitsAutomaticResume == false)
         #expect(driver.restores == ["F1"])
         let policy = FanPolicy(fanID: "F0", mode: .sensor, sensorID: "T0", low: 40, high: 80)
         try session.apply([policy], temperatureSources: ControlTemperatureSource.resolve([policy], in: driver.value),
                           client: client, uptime: 10, now: now)
-        session.heartbeat(client: client, uptime: 12)
         session.tick(uptime: 12, now: now.addingTimeInterval(4))
         #expect(session.status.owner == nil)
         #expect(driver.restores.last == "F0")
-        #expect(session.status.recoveryReason == .controlFailure)
-        #expect(session.status.message == ControlError.staleSensor.localizedDescription)
+        #expect(session.status.recoveryReason == .samplingInterrupted)
+        #expect(session.status.message == SessionError.controlSampleExpired.localizedDescription)
     }
 
     @Test func externalControllerIsNotTakenOver() throws {
@@ -483,10 +808,9 @@ struct SessionTests {
         let session = try ControlSession(driver: driver, journal: journal)
         try session.apply([FanPolicy(fanID: "F0", mode: .fixed, rpm: 3_000)], client: client, uptime: 10, now: now)
         driver.value.fans[0].target = 4_000
-        session.heartbeat(client: client, uptime: 11)
         session.tick(uptime: 11, now: now.addingTimeInterval(1))
         #expect(driver.writes == ["F0"])
-        #expect(driver.restores == ["F0"])
+        #expect(driver.restores.isEmpty)
         #expect(session.status.owner == nil)
     }
 
@@ -511,17 +835,16 @@ struct SessionTests {
         #expect(journal.fans.isEmpty)
     }
 
-    @Test func expiredConnectionCannotRenewAnotherConnectionsLease() throws {
+    @Test func expiredConnectionCannotCancelAnotherConnectionsIntent() throws {
         let now = Date(), driver = FakeDriver(now: Date()), journal = MemoryJournal(), first = UUID(), second = UUID()
         let session = try ControlSession(driver: driver, journal: journal)
         let policies = [FanPolicy(fanID: "F0", mode: .fixed, rpm: 3_000)]
         try session.apply(policies, client: first, uptime: 10, now: now)
         session.disconnected(client: first)
         try session.apply(policies, client: second, uptime: 11, now: now)
-        session.heartbeat(client: first, uptime: 20)
         session.disconnected(client: first)
         #expect(session.status.owner == second)
         session.tick(uptime: 27, now: now.addingTimeInterval(16))
-        #expect(session.status.owner == nil)
+        #expect(session.status.owner == second && session.status.intentOwner == second)
     }
 }

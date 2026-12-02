@@ -2,30 +2,6 @@ import Foundation
 import FanCore
 import FanHardware
 
-private final class RecoveryJournal: ControlJournal {
-    private let url = URL(fileURLWithPath: "/Library/Application Support/FanControl-helper/recovery.json")
-    private let model: String
-    private struct Record: Codable { var version: Int; var model: String; var fans: [String] }
-    init(model: String) { self.model = model }
-    func load() throws -> Set<String> {
-        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
-        let data = try Data(contentsOf: url)
-        guard data.count <= 4_096 else { throw ControlError.invalidConfiguration }
-        let record = try JSONDecoder().decode(Record.self, from: data)
-        guard record.version == 1, record.model == model,
-              record.fans.count <= 16,
-              record.fans.allSatisfy({ SMCFanControl.fanIndex($0) != nil }) else { throw ControlError.invalidConfiguration }
-        return Set(record.fans)
-    }
-    func save(_ fans: Set<String>) throws {
-        let directory = url.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let data = try JSONEncoder().encode(Record(version: 1, model: model, fans: fans.sorted()))
-        try data.write(to: url, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-    }
-}
-
 private final class TimedFanDriver: FanControlDriver {
     private let device: SMCDevice
     init(device: SMCDevice) { self.device = device }
@@ -43,7 +19,10 @@ private final class TimedFanDriver: FanControlDriver {
         try timed("snapshot") { try device.controlSnapshot(temperatureSources: temperatureSources) }
     }
     func setTarget(fanID: String, rpm: Double) throws {
-        try timed("setTarget") { try device.setTarget(fanID: fanID, rpm: rpm) }
+        try setTarget(fanID: fanID, rpm: rpm, beforeWrite: {})
+    }
+    func setTarget(fanID: String, rpm: Double, beforeWrite: () throws -> Void) throws {
+        try timed("setTarget") { try device.setTarget(fanID: fanID, rpm: rpm, beforeWrite: beforeWrite) }
     }
     func restoreAutomatic(fanID: String) throws {
         try timed("restoreAutomatic") { try device.restoreAutomatic(fanID: fanID) }
@@ -62,16 +41,30 @@ private actor HelperWorker {
     private var nextInitializationAttempt: TimeInterval = 0
     private var retryDelay: TimeInterval = 1
     private var ownerConnection: ClientConnection?
+    private var ownerSequence: UInt64?
+
+    private func fanStatus(for client: UUID) -> HelperReply {
+        let status = session?.status
+        var reply = HelperReply(available: device.controlAvailable && session?.preparingRemoval == false && status?.recoveryBlocked == false,
+                                status: status, error: initializationError)
+        if !device.controlAvailable, reply.status?.message == nil {
+            reply.status?.message = "未检测到可用的风扇调速接口或有效转速范围，目前仅支持监控。"
+        }
+        reply.ownsSession = status?.owner == client
+        reply.ownsIntent = status?.intentOwner == client
+        reply.controlSnapshot = session?.lastSnapshot
+        if status?.owner != nil, let snapshot = reply.controlSnapshot {
+            reply.statusAge = max(0, Date().timeIntervalSince(snapshot.timestamp))
+        }
+        if let owner = status?.owner ?? status?.intentOwner, owner != client { reply.available = false }
+        return reply
+    }
 
     private func publishOwnerStatus() {
-        guard let connection = ownerConnection, let session else { return }
-        let status = session.status
-        var reply = HelperReply(available: device.controlAvailable && !status.recoveryBlocked && !session.preparingRemoval,
-                                status: status)
-        reply.ownsSession = status.owner == connection.id
-        if let owner = status.owner, owner != connection.id { reply.available = false }
+        guard let connection = ownerConnection else { return }
+        let reply = fanStatus(for: connection.id)
         connection.inbox.publishFanReply(reply, at: ProcessInfo.processInfo.systemUptime)
-        if status.owner != connection.id { ownerConnection = nil }
+        if !reply.ownsSession && reply.ownsIntent != true { ownerConnection = nil; ownerSequence = nil }
     }
 
     private func initialize(force: Bool = false) {
@@ -80,9 +73,13 @@ private actor HelperWorker {
         do {
             let snapshot = try device.controlSnapshot(temperatureSources: [])
             session = try ControlSession(driver: TimedFanDriver(device: device), journal: RecoveryJournal(model: snapshot.model))
+            if initializationError != nil { SleepDiagnosticLog.helper.event("fan", "initialize.recovered") }
             initializationError = nil
             retryDelay = 1
         } catch {
+            if initializationError != error.localizedDescription {
+                SleepDiagnosticLog.helper.event("fan", "initialize.failed", SleepDiagnosticLog.describe(error), error: true)
+            }
             initializationError = error.localizedDescription
             device.reset()
             nextInitializationAttempt = uptime + retryDelay
@@ -92,14 +89,20 @@ private actor HelperWorker {
 
     func request(_ data: Data, connection: ClientConnection, receivedAt: TimeInterval) async -> Data {
         let client = connection.id
-        var response = HelperReply(available: false)
+        var requestError: (any Error)?
+        var applyRequest: HelperRequest?
         let queueDelay = ProcessInfo.processInfo.systemUptime - receivedAt
         do {
             guard connection.isOpen else { throw SessionError.notOwner }
             guard data.count <= 65_536 else { throw ControlError.invalidConfiguration }
             let request = try JSONDecoder().decode(HelperRequest.self, from: data)
             guard request.version == HelperConstants.protocolVersion, request.policies.count <= 16 else { throw ControlError.invalidConfiguration }
-            if request.operation != .heartbeat && request.operation != .status { connection.inbox.invalidateFanReply() }
+            // 新策略进入串行队列后才取代旧意图，避免拒绝或等待的新策略中断健康的调速周期。
+            if request.operation == .apply, let sequence = request.fanIntentSequence {
+                connection.inbox.recordFanIntent(sequence)
+            }
+            let currentIntent = { connection.isOpen && (request.fanIntentSequence.map { connection.inbox.isCurrentFanIntent($0) } ?? true) }
+            if request.operation != .status { connection.inbox.invalidateFanReply() }
             if queueDelay >= 1 {
                 SleepDiagnosticLog.helper.event("fan", "request.delayed", "operation=\(request.operation.rawValue) queueSeconds=\(queueDelay)", error: true)
             }
@@ -131,29 +134,37 @@ private actor HelperWorker {
                 return (try? JSONEncoder().encode(HelperReply(available: false, status: session?.status))) ?? Data()
             }
             initialize(force: request.operation == .restore)
-            response.error = initializationError
-            response.available = device.controlAvailable && session != nil && session?.preparingRemoval == false
             if request.operation != .status {
-                guard let session else { throw ControlError.readOnly }
+                guard let session else { throw HelperOperationError(message: initializationError ?? ControlError.readOnly.localizedDescription) }
                 switch request.operation {
                 case .status: break
-                case .heartbeat: session.heartbeat(client: client, uptime: receivedAt)
-                case .restore: try session.release(client: client)
+                case .restore:
+                    guard currentIntent() else { throw SessionError.notOwner }
+                    try session.release(client: client)
                 case .prepareUninstall, .cancelUninstall, .sleepStatus, .sleepEnable, .sleepHeartbeat, .sleepDisable, .sleepDiagnostics: break
                 case .apply:
-                    guard removalOwner == nil, connection.isOpen, device.controlAvailable else { throw ControlError.readOnly }
+                    applyRequest = request
+                    guard removalOwner == nil, currentIntent(), device.controlAvailable else { throw ControlError.readOnly }
                     let state = ProcessInfo.processInfo.thermalState
                     guard state != .serious, state != .critical else { throw ControlError.readOnly }
                     try session.apply(request.policies, temperatureSources: request.temperatureSources,
                                       client: client, uptime: ProcessInfo.processInfo.systemUptime, now: Date(),
-                                      ownerConnected: { connection.isOpen })
-                    // 写入确认后重新计时；断连期间完成写入时立即恢复。 / Renew after confirmation, or restore if disconnected.
-                    guard connection.isOpen else { session.disconnected(client: client); throw SessionError.notOwner }
-                    session.heartbeat(client: client, uptime: ProcessInfo.processInfo.systemUptime)
-                    if session.status.owner == client { ownerConnection = connection }
+                                      ownerConnected: currentIntent)
+                    // 写入期间连接关闭或收到新意图时立即恢复。 / Restore immediately if the connection closed or the intent changed during the write.
+                    guard currentIntent() else { session.disconnected(client: client); throw SessionError.notOwner }
                 }
             }
         } catch {
+            requestError = error
+        }
+        var response = fanStatus(for: client)
+        if let applyRequest, response.ownsSession || response.ownsIntent == true, connection.isOpen,
+           applyRequest.fanIntentSequence.map({ connection.inbox.isCurrentFanIntent($0) }) ?? true {
+            ownerConnection = connection; ownerSequence = applyRequest.fanIntentSequence
+        }
+        publishOwnerStatus()
+        connection.inbox.publishFanReply(response, at: ProcessInfo.processInfo.systemUptime)
+        if let error = requestError {
             response.error = error.localizedDescription
             if let error = error as? SessionError, case .readingsNotReady = error {
                 response.readingsNotReady = true
@@ -161,15 +172,11 @@ private actor HelperWorker {
             if let error = error as? SessionError, case .confirmedWriteStale = error {
                 response.confirmedWriteStale = true
             }
+            if let error = error as? SessionError, case .controlSampleExpired = error {
+                response.controlSampleExpired = true
+                SleepDiagnosticLog.helper.event("fan", "apply.sample_expired", "stage=beforeTargetWrite recoveryBlocked=\(session?.status.recoveryBlocked == true)")
+            }
         }
-        response.status = session?.status
-        if !device.controlAvailable, response.status?.message == nil {
-            response.status?.message = "未检测到可用的风扇调速接口或有效转速范围，目前仅支持监控。"
-        }
-        response.ownsSession = session?.status.owner == client
-        if let owner = session?.status.owner, owner != client { response.available = false }
-        if session?.status.recoveryBlocked == true { response.available = false }
-        publishOwnerStatus()
         return (try? JSONEncoder().encode(response)) ?? Data()
     }
 
@@ -181,18 +188,18 @@ private actor HelperWorker {
         }
         initialize()
         let state = ProcessInfo.processInfo.thermalState
-        if let session, let connection = ownerConnection, session.status.owner == connection.id,
-           let heartbeat = connection.inbox.latest(.fan) {
-            session.heartbeat(client: connection.id, uptime: heartbeat)
-        }
-        let connection = ownerConnection
+        let connection = ownerConnection, sequence = ownerSequence
+        let previous = session?.status
         session?.tick(uptime: ProcessInfo.processInfo.systemUptime, now: Date(), thermalEmergency: state == .serious || state == .critical,
-                      ownerConnected: { connection?.isOpen == true })
+                      ownerConnected: { connection?.isOpen == true && (sequence.map { connection?.inbox.isCurrentFanIntent($0) == true } ?? true) })
+        if let status = session?.status, status.message != previous?.message || status.owner != previous?.owner {
+            SleepDiagnosticLog.helper.event("fan", "state.changed", "owner=\(status.owner?.uuidString ?? "none") intent=\(status.intentOwner?.uuidString ?? "none") reason=\(status.recoveryReason?.rawValue ?? "none") blocked=\(status.recoveryBlocked) message=\(status.message ?? "none")")
+        }
         publishOwnerStatus()
     }
     func disconnected(_ id: UUID) {
         session?.disconnected(client: id)
-        if ownerConnection?.id == id { ownerConnection = nil }
+        if ownerConnection?.id == id { ownerConnection = nil; ownerSequence = nil }
         if removalOwner == id { removalOwner = nil }
     }
 
@@ -219,18 +226,37 @@ private final class Endpoint: NSObject, FanHelperProtocol, Sendable {
         let receivedAt = ProcessInfo.processInfo.systemUptime
         let request = data.count <= 65_536 ? try? JSONDecoder().decode(HelperRequest.self, from: data) : nil
         let valid = request?.version == HelperConstants.protocolVersion && (request?.policies.count ?? 17) <= 16
-        if valid, request?.operation == .heartbeat { connection.inbox.record(.fan, at: receivedAt) }
-        if valid, request?.operation == .sleepHeartbeat { connection.inbox.record(.sleep, at: receivedAt) }
+        // 恢复自动需要立即撤销仍在执行中的写入，不能等到当前硬件调用返回后才登记。
+        if valid, let request, request.operation == .restore, let sequence = request.fanIntentSequence {
+            connection.inbox.recordFanIntent(sequence)
+        }
+        if valid, request?.operation == .sleepHeartbeat { connection.inbox.recordSleepHeartbeat(at: receivedAt) }
+        if valid, request?.operation == .status {
+            if let cached = connection.inbox.fanStatusReply(at: receivedAt), cached.stateUnavailable != true {
+                reply((try? JSONEncoder().encode(cached)) ?? Data())
+                return
+            }
+            var unavailable = HelperReply(available: false)
+            unavailable.stateUnavailable = true
+            reply((try? JSONEncoder().encode(unavailable)) ?? Data())
+            guard connection.inbox.beginFanStatusRequest() else { return }
+            Task {
+                _ = await worker.request(data, connection: connection, receivedAt: receivedAt)
+                connection.inbox.endFanStatusRequest()
+            }
+            return
+        }
         if valid, request?.operation == .sleepHeartbeat,
            let cached = connection.inbox.recentSleepReply(at: receivedAt),
            let data = try? JSONEncoder().encode(cached) {
             reply(data)
             return
         }
-        if valid, request?.operation == .heartbeat,
-           let cached = connection.inbox.recentFanReply(at: receivedAt),
-           let data = try? JSONEncoder().encode(cached) {
-            reply(data)
+        if valid, request?.operation == .sleepHeartbeat {
+            // 防休眠心跳没有近期状态时不能确认硬件状态。 / A sleep heartbeat without a fresh snapshot confirms no hardware state.
+            var unavailable = HelperReply(available: false)
+            unavailable.stateUnavailable = true
+            reply((try? JSONEncoder().encode(unavailable)) ?? Data())
             return
         }
         Task {
@@ -238,7 +264,7 @@ private final class Endpoint: NSObject, FanHelperProtocol, Sendable {
             if valid, let request, request.operation.isSleepOperation {
                 let response = await worker.sleepWorker.request(request.operation, client: connection.id,
                     isOpen: { self.connection.isOpen }, receivedAt: receivedAt,
-                    latestHeartbeat: { self.connection.inbox.latest(.sleep) }, inbox: self.connection.inbox)
+                    latestHeartbeat: { self.connection.inbox.latestSleepHeartbeat }, inbox: self.connection.inbox)
                 reply((try? JSONEncoder().encode(response)) ?? Data())
             } else {
                 reply(await worker.request(data, connection: connection, receivedAt: receivedAt))

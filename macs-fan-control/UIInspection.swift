@@ -3,7 +3,7 @@ import AppKit
 import Darwin
 import SwiftUI
 
-/// 独立配置和只读 SMC 采样；模拟控制心跳，禁止连接真实服务或写硬件。
+/// 使用独立配置、只读 SMC 采样与模拟风扇服务状态。 / Use isolated settings, read-only SMC sampling, and simulated fan status.
 @MainActor
 struct UIInspection: View {
     @Environment(\.openWindow) private var openWindow
@@ -258,7 +258,7 @@ private final class InspectionService: ControlServiceConnection {
     func unregister(connectionFailed: Bool) async throws { throw ControlError.readOnly }
     func disconnect() {}
     func request(_ request: HelperRequest) async throws -> HelperReply {
-        guard request.operation == .status || request.operation == .heartbeat else { throw ControlError.readOnly }
+        guard request.operation == .status else { throw ControlError.readOnly }
         var reply = HelperReply(available: true, status: SessionStatus(owner: owner,
             policies: policies, pendingRecovery: [], message: nil))
         reply.ownsSession = true

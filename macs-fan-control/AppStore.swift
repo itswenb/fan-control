@@ -12,12 +12,14 @@ import FanHardware
 protocol HardwareSampling: Sendable {
     func sample() async throws -> HardwareSnapshot
     func sample(temperatureSources: [ControlTemperatureSource]) async throws -> HardwareSnapshot
+    func sampleTelemetry(temperatureSources: [ControlTemperatureSource]) async throws -> HardwareSnapshot
     func refreshTemperatureCatalog() async
     func reset() async
 }
 
 extension HardwareSampling {
     func sample(temperatureSources: [ControlTemperatureSource]) async throws -> HardwareSnapshot { try await sample() }
+    func sampleTelemetry(temperatureSources: [ControlTemperatureSource]) async throws -> HardwareSnapshot { try await sample(temperatureSources: temperatureSources) }
     func refreshTemperatureCatalog() async {}
 }
 
@@ -48,6 +50,7 @@ private final class ControlSampleReply {
 
 enum AppLanguage: String, Codable, CaseIterable { case system, chinese, english }
 enum MenuDisplay: String, Codable, CaseIterable { case none, temperature, fan, both }
+enum SleepPreventionMode { case off, keepAwake, includingClosedLid }
 
 struct AppSettings: Codable {
     var unit: TemperatureUnit = .celsius
@@ -153,13 +156,12 @@ final class AppStore {
     private(set) var menuPresented = false
     var now = Date()
     var isLoading = true
-    var isSuspended = false { didSet { updateControlActivity() } }
+    var isSuspended = false { didSet { updateClamshellActivity() } }
     var connectionError: String?
     var alertMessage: String?
     var presets: [FanPreset] = []
     var policies: [FanPolicy] = [] {
         didSet {
-            updateControlActivity()
             if oldValue.contains(where: { $0.mode != .automatic }) != hasCustomControl { restartHelperPolling() }
         }
     }
@@ -189,6 +191,12 @@ final class AppStore {
     var helperInstalling = false
     var helperConnectionFailed = false
     let sleepControl: SleepInhibitionController
+    private(set) var sleepModeChanging = false
+    var sleepMode: SleepPreventionMode {
+        if sleepControl.isOn { return .includingClosedLid }
+        return idleSleepAssertionID == nil ? .off : .keepAwake
+    }
+    private var idleSleepAssertionID: UInt32?
     var settings: AppSettings {
         didSet {
             if let data = try? JSONEncoder().encode(settings) { defaults.set(data, forKey: "settings") }
@@ -203,7 +211,7 @@ final class AppStore {
     @ObservationIgnored private var pollingTask: Task<Void, Never>?
     @ObservationIgnored private var helperPollingTask: Task<Void, Never>?
     @ObservationIgnored private var started = false
-    @ObservationIgnored private var controlActivity: NSObjectProtocol?
+    @ObservationIgnored private var clamshellActivity: NSObjectProtocol?
     @ObservationIgnored private var sleepRestoreTask: Task<Void, Never>?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var monitoringGeneration = 0
@@ -223,10 +231,14 @@ final class AppStore {
     @ObservationIgnored private var nextStaleWriteRetry: TimeInterval = 0
     @ObservationIgnored private var userControlEpoch = 0
     @ObservationIgnored private var pendingAutomaticIntent = false
+    @ObservationIgnored private var uncertainApply: LastControlConfiguration?
+    @ObservationIgnored private var serviceControlSnapshot: HardwareSnapshot?
     @ObservationIgnored private let repository: PresetRepository
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let helper: any ControlServiceConnection
     @ObservationIgnored private let sleepHelper: any ControlServiceConnection
+    @ObservationIgnored private let idleSleepAssertion: IdleSleepAssertion
+    @ObservationIgnored private var sleepModeRevision = 0
     @ObservationIgnored private let sleepLog: SleepDiagnosticLog
     @ObservationIgnored private var diagnosticExportPending = false
     @ObservationIgnored private var pendingControlSample: UUID?
@@ -235,11 +247,12 @@ final class AppStore {
     init(defaults: UserDefaults = .standard, storageDirectory: URL? = nil,
          reader: any HardwareSampling = SMCReader(), helper: any ControlServiceConnection = HelperClient(),
          sleepLights: (any LidBacklightManaging)? = nil, sleepHelper: (any ControlServiceConnection)? = nil,
-         controlSampleTimeout: Duration = .seconds(5)) {
+         controlSampleTimeout: Duration = .seconds(5), idleSleepAssertion: IdleSleepAssertion = .system) {
         self.defaults = defaults
         self.reader = reader
         self.controlSampleTimeout = controlSampleTimeout
         self.helper = helper
+        self.idleSleepAssertion = idleSleepAssertion
         let sleepHelper = sleepHelper ?? (helper is HelperClient ? HelperClient() : helper)
         self.sleepHelper = sleepHelper
         let log = Bundle.main.bundleIdentifier == HelperConstants.appIdentifier ? SleepDiagnosticLog.application : SleepDiagnosticLog()
@@ -258,7 +271,7 @@ final class AppStore {
         catch { configurationError = error.localizedDescription }
         refreshLoginStatus()
         refreshHelperRegistration()
-        sleepControl.onChange = { [weak self] in self?.updateControlActivity() }
+        sleepControl.onChange = { [weak self] in self?.updateClamshellActivity() }
         helper.onDisconnect = { [weak self] in
             guard let self else { return }
             self.fanSafetyMessage = nil
@@ -394,7 +407,7 @@ final class AppStore {
         guard started, !isSuspended, sleepRestoreTask == nil else { return }
         helperPollingTask?.cancel()
         let expectedGeneration = generation
-        // 监控读取可能较慢或失败；控制租约的心跳必须独立于界面采样。
+        // 状态与新温度不能等候慢速 RPM 监控；风扇服务独立维持控制。
         helperPollingTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self, !self.isSuspended, self.generation == expectedGeneration else { return }
@@ -450,6 +463,7 @@ final class AppStore {
                     var value: HardwareSnapshot
                     if full {
                         value = try await self.reader.sample()
+                        value = self.mergeServiceReadings(value, at: Date())
                     } else {
                         let needsTemperature = self.menuPresented || self.settings.menuDisplay == .temperature || self.settings.menuDisplay == .both
                         let sensor = self.selectedSensor ?? self.snapshot?.sensors.first(where: { self.settings.sensorID.isEmpty ? $0.group == .cpu : $0.id == self.settings.sensorID })
@@ -457,7 +471,12 @@ final class AppStore {
                         if needsTemperature, let snapshot = self.snapshot, let sensor {
                             sources = (try? ControlTemperatureSource.resolve([FanPolicy(fanID: "", mode: .sensor, sensorID: sensor.id)], in: snapshot)) ?? []
                         } else { sources = [] }
-                        value = try await self.reader.sample(temperatureSources: sources)
+                        let shared = self.serviceControlSnapshot?.model == self.snapshot?.model
+                            && self.serviceControlSnapshot?.source == self.snapshot?.source
+                            ? (self.serviceControlSnapshot?.sensors.filter { $0.isFresh(at: Date()) } ?? []) : []
+                        let extraSources = sources.filter { source in !shared.contains { $0.id == source.id } }
+                        value = try await self.hasCustomControl ? self.reader.sampleTelemetry(temperatureSources: extraSources)
+                            : self.reader.sample(temperatureSources: extraSources)
                         value = self.mergeMonitoringReadings(value)
                     }
                     guard !Task.isCancelled, self.generation == expectedGeneration,
@@ -498,6 +517,30 @@ final class AppStore {
         for index in value.fans.indices {
             if let previous = snapshot?.fans.first(where: { $0.id == value.fans[index].id }) { value.fans[index].name = previous.name }
         }
+        return mergeServiceReadings(value, at: Date())
+    }
+
+    /// 仅合并同一设备更新的有效反馈，保留原采样时间和监控目录。 / Merge newer valid feedback without changing sample times or the monitoring catalog.
+    private func mergeServiceReadings(_ reading: HardwareSnapshot, at date: Date) -> HardwareSnapshot {
+        guard let shared = serviceControlSnapshot, shared.model == reading.model, shared.source == reading.source else { return reading }
+        var value = reading
+        let sensors = Dictionary(shared.sensors.filter { $0.isFresh(at: date) }.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        for index in value.sensors.indices {
+            let current = value.sensors[index]
+            guard var update = sensors[current.id] else { continue }
+            if current.isFresh(at: date), let previous = current.sampledAt, let incoming = update.sampledAt, previous > incoming { continue }
+            update.name = current.name; update.group = current.group
+            value.sensors[index] = update
+        }
+        for index in value.fans.indices {
+            let current = value.fans[index]
+            guard let update = shared.fans.first(where: { $0.id == current.id }), update.isControlFresh(at: date) else { continue }
+            if current.isControlFresh(at: date), let previous = current.controlSampledAt ?? current.sampledAt,
+               let incoming = update.controlSampledAt ?? update.sampledAt, previous > incoming { continue }
+            value.fans[index].mode = update.mode
+            value.fans[index].target = update.target
+            value.fans[index].controlSampledAt = update.controlSampledAt ?? update.sampledAt
+        }
         return value
     }
 
@@ -511,6 +554,7 @@ final class AppStore {
     func suspend() {
         guard !isSuspended else { return }
         isSuspended = true
+        sleepModeRevision += 1
         sleepControl.stop()
         Task { try? await sleepControl.release() }
         helperSessionKnown = false
@@ -550,24 +594,26 @@ final class AppStore {
         pollingTask?.cancel(); helperPollingTask?.cancel(); generation += 1
         started = false
         startupRestorePending = false
+        sleepModeRevision += 1
+        do { try releaseIdleSleepAssertion() }
+        catch { record(error.localizedDescription, error: true) }
         sleepControl.stop()
         if helper !== sleepHelper { sleepHelper.disconnect() }
         helper.disconnect()
-        endControlActivity()
+        endClamshellActivity()
     }
 
-    private func updateControlActivity() {
-        guard hasCustomControl || sleepControl.needsRelease, !isSuspended else { endControlActivity(); return }
-        if controlActivity == nil {
-            // 维持用户主动选择的持续控制；仍允许熄屏、合盖和系统正常睡眠。
-            controlActivity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
-                                                                   reason: "维持用户选择的风扇或防休眠会话心跳")
+    private func updateClamshellActivity() {
+        guard sleepControl.needsRelease, !isSuspended else { endClamshellActivity(); return }
+        if clamshellActivity == nil {
+            clamshellActivity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
+                                                                     reason: "维持合盖防休眠会话心跳")
         }
     }
 
-    private func endControlActivity() {
-        if let controlActivity { ProcessInfo.processInfo.endActivity(controlActivity) }
-        controlActivity = nil
+    private func endClamshellActivity() {
+        if let clamshellActivity { ProcessInfo.processInfo.endActivity(clamshellActivity) }
+        clamshellActivity = nil
     }
 
     func apply(_ newPolicies: [FanPolicy], presetID: UUID? = nil, builtIn: String = "custom", isRecovery: Bool = false) async throws {
@@ -600,21 +646,35 @@ final class AppStore {
                                                              temperatureSources: temperatureSources))
             guard reply.status?.recoveryBlocked == false, reply.status?.policies == expected else { throw SessionError.recoveryRequired }
         } catch {
+            guard controlRevision == expectedRevision, userControlEpoch == expectedUserControlEpoch else { throw error }
             if let error = error as? HelperClientError, case .readingsNotReady = error { throw error }
-            if let error = error as? HelperClientError, case .confirmedWriteStale = error {
+            if let error = error as? HelperClientError, case .timeout = error {
+                if controlRevision == expectedRevision, userControlEpoch == expectedUserControlEpoch {
+                    uncertainApply = LastControlConfiguration(model: snapshot.model, policies: newPolicies,
+                                                              presetID: presetID, fullSpeed: builtIn == "full")
+                }
+                recoveryUnconfirmed = true
+                helperAvailable = false
+                throw error
+            }
+            if let error = error as? HelperClientError, error.requiresSamplingRecovery {
                 if controlRevision == expectedRevision && !isRecovery {
                     lastControl = LastControlConfiguration(model: snapshot.model, policies: newPolicies,
                                                            presetID: presetID, fullSpeed: builtIn == "full")
                     saveLastControl()
                     startupRestoreAttempts = 0; lastRestoreSample = nil
-                    staleWriteRetry = true
-                    nextStaleWriteRetry = ProcessInfo.processInfo.systemUptime + 1
                     startupRestorePending = true
                 }
+                staleWriteRetry = true
+                nextStaleWriteRetry = ProcessInfo.processInfo.systemUptime + 1
                 recoveryUnconfirmed = true
                 throw error
             }
-            helper.disconnect()
+            // 服务已回复时保留连接，让状态查询确认旧策略或服务端恢复结果。
+            switch error as? HelperClientError {
+            case .remote?: break
+            default: helper.disconnect()
+            }
             recoveryUnconfirmed = true
             helperAvailable = false
             throw error
@@ -679,7 +739,7 @@ final class AppStore {
     }
 
     func restoreAutomatic() {
-        guard helperAvailable || recoveryUnconfirmed || controlPending else { showControlSetup = true; return }
+        guard helperAvailable || hasCustomControl || recoveryUnconfirmed || controlPending else { showControlSetup = true; return }
         if !controlPending && !hasCustomControl && !recoveryUnconfirmed && snapshot?.fans.contains(where: { $0.mode == .fixed }) == true {
             alertMessage = text("请先在其他风扇工具中恢复自动并退出该工具，再使用 Fan Control 调速。", "Restore automatic mode in the other fan utility and quit it before using Fan Control.")
             return
@@ -693,10 +753,10 @@ final class AppStore {
             lastControl = LastControlConfiguration(model: snapshot.model, policies: [], presetID: nil, fullSpeed: false)
             saveLastControl()
         }
-        if controlPending { helper.disconnect() }
+        uncertainApply = nil
         Task {
             defer { pendingAutomaticIntent = false }
-            do { try await restoreHardware(rememberSelection: true) } catch { alertMessage = error.localizedDescription }
+            do { try await restoreHardware(rememberSelection: true, interruptPending: true) } catch { alertMessage = error.localizedDescription }
         }
     }
 
@@ -810,13 +870,63 @@ final class AppStore {
         let check = helperStatusCheck
         let revision = controlRevision, expectedGeneration = generation
         do {
-            let reply = try await helper.request(HelperRequest(operation: hasCustomControl && !recoveryUnconfirmed ? .heartbeat : .status))
+            let reply = try await helper.request(HelperRequest(operation: .status))
             guard !controlPending, check == helperStatusCheck, revision == controlRevision, expectedGeneration == generation else { return }
             guard let status = reply.status else { throw SessionError.recoveryRequired }
             helperConnectedThisLaunch = true
             helperSessionKnown = true
             helperConnectionFailed = false
-            recoveryUnconfirmed = status.recoveryBlocked || (recoveryUnconfirmed && status.owner != nil)
+            serviceControlSnapshot = reply.controlSnapshot
+            if let current = snapshot {
+                let date = Date()
+                let updated = mergeServiceReadings(current, at: date)
+                if current.sensors != updated.sensors || current.fans != updated.fans {
+                    snapshot = updated
+                    now = date
+                }
+            }
+            if reply.ownsIntent == true, let desired = status.desiredPolicies {
+                uncertainApply = nil
+                startupRestorePending = false
+                staleWriteRetry = false
+                recoveryUnconfirmed = status.recoveryBlocked
+                helperAvailable = reply.available && !status.recoveryBlocked
+                policies = desired
+                displayPolicies = status.policies
+                helperMessage = status.message ?? text("控制服务独立维持策略", "The service is maintaining the policy")
+                if fanSafetyMessage != status.message, let message = status.message { record(message) }
+                fanSafetyMessage = status.message
+                if reply.ownsSession { syncActivePreset(); rememberControl() }
+                else if let snapshot {
+                    lastControl = LastControlConfiguration(model: snapshot.model, policies: desired,
+                        presetID: activePresetID, fullSpeed: activeBuiltIn == "full")
+                    saveLastControl()
+                }
+                return
+            }
+            if let uncertain = uncertainApply, !status.recoveryBlocked {
+                if reply.ownsSession && status.policies == uncertain.policies {
+                    policies = uncertain.policies
+                    displayPolicies = uncertain.policies
+                    activePresetID = uncertain.presetID
+                    activeBuiltIn = uncertain.fullSpeed ? "full" : "custom"
+                    recoveryUnconfirmed = false
+                    uncertainApply = nil
+                } else if status.owner == nil {
+                    uncertainApply = nil
+                    recoveryUnconfirmed = false
+                    if !pendingAutomaticIntent && (status.recoveryReason == nil || status.recoveryReason?.permitsAutomaticResume == true) {
+                        lastControl = uncertain
+                        saveLastControl()
+                        startupRestoreAttempts = 0
+                        lastRestoreSample = nil
+                        startupRestorePending = true
+                        staleWriteRetry = true
+                        nextStaleWriteRetry = ProcessInfo.processInfo.systemUptime + 1
+                    }
+                }
+            }
+            recoveryUnconfirmed = status.recoveryBlocked || (recoveryUnconfirmed && status.owner != nil && !reply.ownsSession)
             helperAvailable = reply.available && !recoveryUnconfirmed
             helperMessage = reply.available ? text("控制服务已连接", "Control service connected") : (status.message ?? text("控制暂不可用：未检测到可用的调速接口，或另一连接正在使用服务。", "Control unavailable: no compatible fan control interface or another active connection."))
             let safetyMessage = reply.ownsSession ? status.message : nil
@@ -826,8 +936,8 @@ final class AppStore {
             if displayPolicies != status.policies { displayPolicies = status.policies }
             if !recoveryUnconfirmed {
                 // 服务确认安全故障时终止恢复；Never retry a confirmed safety failure.
-                if startupRestorePending, startupRestoreAttempts > 0,
-                   status.recoveryReason == .controlFailure || status.recoveryReason == .thermalEmergency {
+                if startupRestorePending && (status.recoveryReason == .serviceRestarted ||
+                   (startupRestoreAttempts > 0 && (status.recoveryReason == .controlFailure || status.recoveryReason == .thermalEmergency))) {
                     startupRestorePending = false
                     let message = text("上次策略未自动恢复：", "Last policy was not resumed: ")
                         + (status.message ?? SessionError.recoveryRequired.localizedDescription)
@@ -840,7 +950,7 @@ final class AppStore {
                     startupRestorePending = true
                     startupRestoreAttempts = 0
                     lastRestoreSample = nil
-                    staleWriteRetry = status.recoveryReason == .postWriteStale
+                    staleWriteRetry = status.recoveryReason == .postWriteStale || status.recoveryReason == .samplingInterrupted
                     nextStaleWriteRetry = ProcessInfo.processInfo.systemUptime + (staleWriteRetry ? 1 : 0)
                 }
                 let ownedPolicies = reply.ownsSession ? status.policies : []
@@ -851,7 +961,7 @@ final class AppStore {
                     startupRestorePending = false
                     rememberControl()
                 } else if status.owner != nil {
-                    // 另一连接拥有会话时只同步显示，不接管、不发送其心跳。
+                    // 另一连接拥有会话时沿用服务返回的策略，仅同步界面。
                     startupRestorePending = false
                     if lastControl == nil { rememberControl() }
                 } else {
@@ -862,8 +972,21 @@ final class AppStore {
             }
         } catch {
             guard !controlPending, check == helperStatusCheck, expectedGeneration == generation else { return }
+            if let clientError = error as? HelperClientError, clientError.isUnconfirmedStatus {
+                helperAvailable = false
+                helperSessionKnown = false
+                helperMessage = text("控制状态暂未确认，正在等待服务响应。", "Control status is not confirmed; waiting for the service.")
+                return
+            }
             helperAvailable = false
             helperSessionKnown = false
+            if let clientError = error as? HelperClientError, case .remote(let detail) = clientError {
+                helperConnectedThisLaunch = true
+                helperConnectionFailed = false
+                helperMessage = detail
+                if hasCustomControl { recoveryUnconfirmed = true }
+                return
+            }
             helperConnectionFailed = true
             helperMessage = text("控制服务无法连接。请在设置中更新服务。", "Unable to connect to the control service. Update it in Settings.") + " " + error.localizedDescription
             if hasCustomControl { recoveryUnconfirmed = true }
@@ -886,16 +1009,16 @@ final class AppStore {
               defaults.string(forKey: "automaticHelperRepairAttemptedBuild") != identity else { return }
         if let clientError = error as? HelperClientError {
             switch clientError {
-            case .timeout, .remote, .readingsNotReady, .confirmedWriteStale: return
-            case .disconnected: break
+            case .timeout, .stateUnavailable, .invalidResponse, .remote, .readingsNotReady, .confirmedWriteStale, .controlSampleExpired: return
+            case .disconnected, .protocolMismatch: break
             }
         }
         registerHelper(automatic: true)
     }
 
-    func restoreHardware(rememberSelection: Bool = false) async throws {
+    func restoreHardware(rememberSelection: Bool = false, interruptPending: Bool = false) async throws {
         // 退出或睡眠可能发生在一次 apply 中间；先让该请求结束，再恢复。
-        while controlPending { try await Task.sleep(for: .milliseconds(100)) }
+        while controlPending && !interruptPending { try await Task.sleep(for: .milliseconds(100)) }
         controlPending = true
         controlRevision += 1
         defer { controlPending = false }
@@ -907,34 +1030,69 @@ final class AppStore {
             displayPolicies = []; helperSessionKnown = true
             if rememberSelection { rememberControl() }
             record(text("已确认恢复系统自动。", "Restored to automatic mode."))
-        } catch { helper.disconnect(); recoveryUnconfirmed = true; throw error }
+        } catch {
+            switch error as? HelperClientError {
+            case .timeout?, .remote?: break
+            default: helper.disconnect()
+            }
+            recoveryUnconfirmed = true
+            throw error
+        }
     }
 
-    func setSleepInhibition(_ enabled: Bool) {
-        guard !helperInstalling, !sleepControl.pending || !enabled else { return }
+    func setSleepMode(_ mode: SleepPreventionMode) async {
+        guard !isSuspended, !sleepModeChanging, !sleepControl.pending else { return }
+        guard mode != sleepMode || sleepControl.phase == .unknown else { return }
+        guard !helperInstalling || (mode != .includingClosedLid && !sleepControl.needsRelease) else { return }
+        let previousMode = sleepMode
+        let revision = sleepModeRevision
+        sleepModeChanging = true
+        defer { sleepModeChanging = false }
         sleepActionError = nil
-        Task {
-            do {
-                if enabled, !helperRegistered || helperConnectionFailed {
+        do {
+            switch mode {
+            case .off:
+                try releaseIdleSleepAssertion()
+                try await sleepControl.release()
+            case .keepAwake:
+                try await sleepControl.release()
+                guard revision == sleepModeRevision else { return }
+                idleSleepAssertionID = try idleSleepAssertion.acquire()
+            case .includingClosedLid:
+                if !sleepHelper.installed || helperConnectionFailed {
                     guard canRegisterHelper else { throw ControlError.readOnly }
                     helperInstalling = true
                     defer { helperInstalling = false }
                     try await helper.register()
+                    guard revision == sleepModeRevision else { return }
                     refreshHelperRegistration()
-                    sleepControl.start()
                 }
-                try await sleepControl.setEnabled(enabled)
-            } catch {
-                record(error.localizedDescription, error: true)
-                // 菜单中直接显示错误，不要求打开主窗口。 / Keep menu-action errors in the menu.
-                sleepActionError = error.localizedDescription
+                try releaseIdleSleepAssertion()
+                try await sleepControl.setEnabled(true)
             }
+        } catch {
+            guard revision == sleepModeRevision else { return }
+            var detail = error.localizedDescription
+            // 合盖模式的失败已确认恢复时，可以保留用户原先的普通防休眠。
+            if previousMode == .keepAwake, idleSleepAssertionID == nil, !sleepControl.needsRelease {
+                do { idleSleepAssertionID = try idleSleepAssertion.acquire() }
+                catch { detail += "\n" + error.localizedDescription }
+            }
+            record(detail, error: true)
+            sleepActionError = detail
         }
+    }
+
+    private func releaseIdleSleepAssertion() throws {
+        guard let id = idleSleepAssertionID else { return }
+        try idleSleepAssertion.release(id)
+        idleSleepAssertionID = nil
     }
 
     var sleepActionError: String?
 
     func restoreForTermination() async throws {
+        sleepModeRevision += 1
         try await sleepControl.release()
         if hasCustomControl || recoveryUnconfirmed || controlPending { try await restoreHardware() }
     }
@@ -981,15 +1139,15 @@ final class AppStore {
             startupRestorePending = false
             return
         }
-        // 同一个样本只校验一次；心跳更快不能提前耗尽唤醒后的三个采样机会。
+        // 高频状态轮询仍只校验每个样本一次，保留唤醒后的三个采样机会。
         guard lastRestoreSample != snapshot.timestamp else { return }
         lastRestoreSample = snapshot.timestamp
         do {
             try lastControl.validateForResume(in: snapshot, at: Date())
         } catch {
             startupRestoreAttempts += 1
-            if staleWriteRetry { nextStaleWriteRetry = ProcessInfo.processInfo.systemUptime + min(4, pow(2, Double(startupRestoreAttempts - 1))) }
-            if startupRestoreAttempts >= 3 {
+            if staleWriteRetry { nextStaleWriteRetry = ProcessInfo.processInfo.systemUptime + min(30, pow(2, Double(min(startupRestoreAttempts - 1, 5)))) }
+            if startupRestoreAttempts >= 3 && !staleWriteRetry {
                 startupRestorePending = false
                 let message = text("上次策略未自动恢复：", "Last policy was not resumed: ") + error.localizedDescription
                 alertMessage = message
@@ -1011,17 +1169,19 @@ final class AppStore {
             guard userControlEpoch == retryEpoch, generation == retryGeneration, !isSuspended else { return }
             if let clientError = error as? HelperClientError {
                 switch clientError {
-                case .readingsNotReady, .timeout, .disconnected, .confirmedWriteStale:
+                case .readingsNotReady, .timeout, .stateUnavailable, .disconnected, .confirmedWriteStale, .controlSampleExpired:
                     startupRestoreAttempts += 1
-                    if staleWriteRetry { nextStaleWriteRetry = ProcessInfo.processInfo.systemUptime + min(4, pow(2, Double(startupRestoreAttempts - 1))) }
-                    if startupRestoreAttempts < 3 {
+                    if staleWriteRetry { nextStaleWriteRetry = ProcessInfo.processInfo.systemUptime + min(30, pow(2, Double(min(startupRestoreAttempts - 1, 5)))) }
+                    let safeToWait: Bool = if case .readingsNotReady = clientError { true }
+                        else { clientError.requiresSamplingRecovery }
+                    if startupRestoreAttempts < 3 || (staleWriteRetry && safeToWait) {
                         // 未确认的写入必须等状态查询解除恢复阻塞；Wait for confirmed recovery before retrying.
                         startupRestorePending = true
                         if case .readingsNotReady = clientError { return }
                         record(text("恢复请求未确认，等待控制服务确认系统自动后重试。", "Resume request unconfirmed. Waiting for confirmed automatic mode before retrying."))
                         return
                     }
-                case .remote: break
+                case .invalidResponse, .protocolMismatch, .remote: break
                 }
             }
             let message = text("上次策略恢复失败：", "Unable to resume the last policy: ") + error.localizedDescription
@@ -1070,10 +1230,10 @@ final class AppStore {
         panel.nameFieldStringValue = "FanControl-diagnostics.txt"
         panel.allowedContentTypes = [.plainText]
         let started = ProcessInfo.processInfo.systemUptime
-        sleepLog.event("app", "diagnostics.panel_opened", "sleepPhase=\(sleepControl.phase)")
+        sleepLog.event("app", "diagnostics.panel_opened", "sleepMode=\(sleepMode) sleepPhase=\(sleepControl.phase)")
         Task {
             defer { diagnosticExportPending = false }
-            // 异步展示，选保存位置时继续维持控制心跳。 / Keep control heartbeats running while choosing a destination.
+            // 使用异步面板，选保存位置时继续维持合盖防休眠心跳。
             let response = await panel.begin()
             sleepLog.event("app", "diagnostics.panel_closed", "accepted=\(response == .OK) elapsed=\(ProcessInfo.processInfo.systemUptime - started)")
             guard response == .OK, let url = panel.url else { return }

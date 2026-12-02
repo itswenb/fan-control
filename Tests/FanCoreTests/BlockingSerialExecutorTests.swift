@@ -54,14 +54,8 @@ private actor FanLeaseProbe {
     func delayedTick(started: DispatchSemaphore, release: DispatchSemaphore) -> Bool {
         started.signal()
         _ = release.wait(timeout: .now() + 3)
-        if let received = inbox.latest(.fan) { session.heartbeat(client: client, uptime: received) }
-        session.tick(uptime: 18.9, now: Date())
-        return session.status.owner == client
-    }
-
-    func expire() -> Bool {
-        session.tick(uptime: 29.1, now: Date())
-        return session.status.owner == nil && session.status.recoveryReason == .heartbeatExpired
+        session.tick(uptime: 18.9, now: Date(), ownerConnected: { inbox.isOpen })
+        return session.status.owner == nil && session.status.recoveryReason == .disconnected
     }
 }
 
@@ -83,7 +77,7 @@ struct BlockingSerialExecutorTests {
         #expect(response && elapsed < 1, "Independent power work must respond before the blocked fan operation is released")
     }
 
-    @Test func heartbeatArrivingDuringBlockedFanWorkIsNotLost() async throws {
+    @Test func connectionClosingDuringBlockedFanWorkTriggersRecoveryWhenItResumes() async throws {
         let inbox = LeaseHeartbeatInbox(), started = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
         let worker = try FanLeaseProbe(inbox: inbox)
         let operation = Task { await worker.delayedTick(started: started, release: release) }
@@ -91,29 +85,26 @@ struct BlockingSerialExecutorTests {
             DispatchQueue.global().async { continuation.resume(returning: started.wait(timeout: .now() + 2) == .success) }
         }
         guard entered else { release.signal(); _ = await operation.value; Issue.record("The fan worker did not start"); return }
-        inbox.record(.fan, at: 14)
+        inbox.close()
         release.signal()
         #expect(await operation.value)
-        inbox.close()
-        #expect(await worker.expire())
     }
 
-    @Test func recentHeartbeatReplyRemainsAvailableDuringLongHardwareStall() async throws {
+    @Test func fanStatusCacheExpiresWhileHardwareIsBlocked() async {
         let started = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
         let blocked = BlockingProbe(), inbox = LeaseHeartbeatInbox(), client = UUID()
         var reply = HelperReply(available: true, status: SessionStatus(owner: client, policies: [], pendingRecovery: [], message: nil))
         reply.ownsSession = true
-        inbox.publishFanReply(reply, at: ProcessInfo.processInfo.systemUptime)
+        inbox.publishFanReply(reply, at: 10)
         let operation = Task { await blocked.wait(started: started, release: release) }
         let entered = await withCheckedContinuation { continuation in
             DispatchQueue.global().async { continuation.resume(returning: started.wait(timeout: .now() + 2) == .success) }
         }
         guard entered else { release.signal(); await operation.value; Issue.record("The blocked worker did not start"); return }
-        try await Task.sleep(for: .seconds(5.2))
-        let now = ProcessInfo.processInfo.systemUptime
-        inbox.record(.fan, at: now)
-        #expect(inbox.recentFanReply(at: now)?.ownsSession == true)
-        #expect(inbox.latest(.fan) == now)
+        #expect(inbox.fanStatusReply(at: 12)?.ownsSession == true)
+        #expect(inbox.fanStatusReply(at: 12)?.available == true)
+        #expect(inbox.fanStatusReply(at: 14)?.stateUnavailable == true)
+        #expect(inbox.fanStatusReply(at: 14)?.available == false)
         release.signal()
         await operation.value
     }

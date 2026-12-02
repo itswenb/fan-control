@@ -69,12 +69,13 @@ struct MenuBarStatusLabel: View {
         let lines = store.menuLines
         let showIcon = lines.isEmpty || store.settings.showMenuIcon
         let speed = showIcon && store.settings.animateMenuIcon ? store.menuFanSpeed : 0
+        let sleepOn = store.sleepMode != .off
         let config = MenuIconOverlay.Configuration(showIcon: showIcon, speed: (speed * 20).rounded() / 20,
-                                                    sleepOn: store.sleepControl.isOn, dark: colorScheme == .dark)
+                                                    sleepOn: sleepOn, dark: colorScheme == .dark)
         Image(nsImage: MenuBarStatusArtwork.make(lines: lines, showIcon: showIcon,
               angle: 0, sleepOn: config.sleepOn, dark: config.dark, drawIcon: !overlayInstalled))
             .interpolation(.high)
-            .accessibilityLabel((["Fan Control"] + lines + (store.sleepControl.isOn ? [store.text("禁止休眠已开启", "Sleep prevention on")] : [])).joined(separator: " · "))
+            .accessibilityLabel((["Fan Control"] + lines + (sleepOn ? [store.text("防休眠已开启", "Sleep prevention on")] : [])).joined(separator: " · "))
             .task(id: config) {
                 for _ in 0..<12 {
                     guard !Task.isCancelled else { return }

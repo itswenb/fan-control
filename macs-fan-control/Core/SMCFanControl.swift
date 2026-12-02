@@ -5,7 +5,7 @@ public struct SMCFanControl: Sendable {
     public typealias Value = (type: String, bytes: [UInt8])
     public let modeKey: String
     public let targetKey: String
-    private let targetType: String
+    private let targetType: String?
 
     public static func fanIndex(_ id: String) -> Int? {
         let bytes = Array(id.utf8)
@@ -14,14 +14,20 @@ public struct SMCFanControl: Sendable {
         return Int(String(id.suffix(1)), radix: 16)
     }
 
-    public static func discover(fanID: String, read: (String) -> Value?) -> SMCFanControl? {
-        guard fanIndex(fanID) != nil, let target = read(fanID + "Tg"),
-              encodeTarget(0, type: target.type)?.count == target.bytes.count,
-              let rpm = SMCCodec.decode(type: target.type, bytes: target.bytes),
-              (0...30_000).contains(rpm) else { return nil }
+    /// 恢复系统自动时，可以仅验证模式键。 / Restoring automatic mode may rely on a verified mode key alone.
+    public static func discover(fanID: String, allowModeOnly: Bool = false, read: (String) -> Value?) -> SMCFanControl? {
+        guard fanIndex(fanID) != nil else { return nil }
+        let targetKey = fanID + "Tg"
+        let targetType: String?
+        if let target = read(targetKey), encodeTarget(0, type: target.type)?.count == target.bytes.count,
+           let rpm = SMCCodec.decode(type: target.type, bytes: target.bytes), (0...30_000).contains(rpm) {
+            targetType = target.type
+        } else {
+            guard allowModeOnly else { return nil }
+            targetType = nil
+        }
         for key in [fanID + "md", fanID + "Md"] {
-            let descriptor = SMCFanControl(modeKey: key, targetKey: fanID + "Tg",
-                                           targetType: target.type)
+            let descriptor = SMCFanControl(modeKey: key, targetKey: targetKey, targetType: targetType)
             if let value = read(key), descriptor.mode(from: value) != nil { return descriptor }
         }
         return nil
@@ -41,7 +47,7 @@ public struct SMCFanControl: Sendable {
         return [manual ? 1 : 0]
     }
 
-    public func targetBytes(rpm: Double) -> [UInt8]? { Self.encodeTarget(rpm, type: targetType) }
+    public func targetBytes(rpm: Double) -> [UInt8]? { targetType.flatMap { Self.encodeTarget(rpm, type: $0) } }
 
     public func supports(range: ClosedRange<Double>) -> Bool {
         targetBytes(rpm: range.lowerBound) != nil && targetBytes(rpm: range.upperBound) != nil

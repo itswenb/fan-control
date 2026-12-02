@@ -159,6 +159,8 @@ public final class SMCDevice: FanControlDriver {
     private let allowWrites: Bool
     private let uptime: () -> TimeInterval
     private var supportedFans = Set<String>()
+    private var controlFanMetadata: (uptime: TimeInterval, fans: [FanReading])?
+    private var controlDescriptors: [String: SMCFanControl] = [:]
     private var temperatureLayout: (readings: [SensorReading], sources: [ControlTemperatureSource])?
 
     public init(allowWrites: Bool = false) {
@@ -184,6 +186,8 @@ public final class SMCDevice: FanControlDriver {
     public func reset() {
         connection = nil; temperatureSampler = nil
         supportedFans = []
+        controlFanMetadata = nil
+        controlDescriptors = [:]
         temperatureLayout = nil
     }
 
@@ -224,26 +228,69 @@ public final class SMCDevice: FanControlDriver {
 
     public func controlSnapshot(temperatureSources: [ControlTemperatureSource]) throws -> HardwareSnapshot {
         let started = uptime()
-        func checkDeadline() throws {
-            guard uptime() - started <= 3 else { throw ControlError.samplingInterrupted }
+        let connection = try openConnection()
+        var snapshot: HardwareSnapshot
+        if let cached = controlFanMetadata, started >= cached.uptime, started - cached.uptime < 300 {
+            let fans = try cached.fans.map { old in
+                let sampledAt = Date(), phaseStarted = uptime()
+                var modeValue: SMCFanControl.Value?, targetValue: SMCFanControl.Value?
+                let control = SMCFanControl.discover(fanID: old.id) { key in
+                    let value = try? connection.read(key)
+                    if key == old.id + "Tg" { targetValue = value } else { modeValue = value }
+                    return value
+                }
+                guard uptime() - phaseStarted <= 3 else { throw ControlError.samplingInterrupted }
+                controlDescriptors[old.id] = control
+                let mode = control.flatMap { descriptor in modeValue.flatMap { descriptor.mode(from: $0) } }
+                return FanReading(id: old.id, name: old.name, rpm: nil, minimum: old.minimum, maximum: old.maximum,
+                                  mode: mode, target: mode == .fixed ? targetValue.flatMap { SMCCodec.decode(type: $0.type, bytes: $0.bytes) } : nil,
+                                  controlSupported: old.validRange.map { control?.supports(range: $0) == true } ?? false,
+                                  controlSampledAt: sampledAt)
+            }
+            supportedFans = Set(fans.filter(\.controlSupported).map(\.id))
+            snapshot = HardwareSnapshot(model: model, chip: chip, source: .live, fans: fans, sensors: [], timestamp: Date())
+        } else {
+            snapshot = try fanSnapshot(includeNames: false, includeRPM: false)
+            if snapshot.fanCountKnown && snapshot.fans.allSatisfy({ $0.controlSupported && $0.validRange != nil }) {
+                controlFanMetadata = (uptime(), snapshot.fans)
+            }
         }
-        var snapshot = try fanSnapshot(includeNames: false, checkDeadline: checkDeadline)
-        try checkDeadline()
-        guard !temperatureSources.isEmpty, let connection else { return snapshot }
-        snapshot.sensors = try readTemperatures(temperatureSources, connection: connection, checkDeadline: checkDeadline)
-        try checkDeadline()
-        if snapshot.sensors.contains(where: { !$0.isFresh(at: Date()) }) {
-            // 低电量深睡或重新上电后端口/不可用键缓存可能失效；只重开一次并重新读取。
-            // 同时复核风扇控制权，不沿用旧温度、不跳过测点、不扫描或持续重试。
-            try connection.reopen()
-            try checkDeadline()
-            snapshot = try fanSnapshot(includeNames: false, checkDeadline: checkDeadline)
-            try checkDeadline()
-            snapshot.sensors = try readTemperatures(temperatureSources, connection: connection, checkDeadline: checkDeadline)
-            try checkDeadline()
+        // 温度的预算从实际采温开始，静态能力读取不消耗温度有效期。
+        var temperatureStarted = uptime()
+        func checkTemperatureDeadline() throws {
+            guard uptime() - temperatureStarted <= 3 else { throw ControlError.samplingInterrupted }
         }
+        if !temperatureSources.isEmpty {
+            snapshot.sensors = try readTemperatures(temperatureSources, connection: connection, checkDeadline: checkTemperatureDeadline)
+            if snapshot.sensors.contains(where: { !$0.isFresh(at: Date()) }) {
+                try connection.reopen()
+                controlFanMetadata = nil; controlDescriptors = [:]
+                snapshot = try fanSnapshot(includeNames: false, includeRPM: false)
+                temperatureStarted = uptime()
+                snapshot.sensors = try readTemperatures(temperatureSources, connection: connection, checkDeadline: checkTemperatureDeadline)
+            }
+        }
+        guard snapshot.fans.allSatisfy({ $0.mode == nil || $0.isControlFresh(at: Date()) }) else { throw ControlError.samplingInterrupted }
         snapshot.timestamp = Date()
         return snapshot
+    }
+
+    /// 后台监控只读 RPM 和额外选择的测点。 / Background telemetry reads RPM and explicitly selected extra sensors.
+    public func telemetrySnapshot(temperatureSources: [ControlTemperatureSource]) throws -> HardwareSnapshot {
+        let connection = try openConnection(), current = uptime()
+        if controlFanMetadata == nil || current - (controlFanMetadata?.uptime ?? 0) >= 300 {
+            let snapshot = try fanSnapshot(includeNames: false)
+            guard snapshot.fanCountKnown else { return snapshot }
+            controlFanMetadata = (current, snapshot.fans)
+        }
+        let fans = (controlFanMetadata?.fans ?? []).map { old in
+            let sampledAt = Date()
+            let rpm = connection.number(old.id + "Ac").flatMap { (0...30_000).contains($0) ? $0 : nil }
+            return FanReading(id: old.id, name: old.name, rpm: rpm, minimum: old.minimum, maximum: old.maximum,
+                              sampledAt: rpm == nil ? nil : sampledAt, controlSupported: old.controlSupported)
+        }
+        return HardwareSnapshot(model: model, chip: chip, source: .live, fans: fans,
+                                sensors: try readTemperatures(temperatureSources, connection: connection), timestamp: Date())
     }
 
     private func readTemperatures(_ temperatureSources: [ControlTemperatureSource], connection: any SMCTransport,
@@ -253,14 +300,17 @@ public final class SMCDevice: FanControlDriver {
         var values: [String: (celsius: Double, date: Date)] = [:]
         for key in keys where isSMCKey(key) {
             try checkDeadline()
-            if let value = connection.number(key), value.isFinite { values[key] = (value, Date()) }
+            // 阻塞读取何时取得值无法证明；以调用开始时间作为保守上界。 / A blocked read may have obtained its value before returning.
+            let sampledAt = Date()
+            if let value = connection.number(key), value.isFinite { values[key] = (value, sampledAt) }
             try checkDeadline()
         }
         // 只有所选源含 HID 测点时才调用库；库目前按批次读取 HID，结果仅保留所需项。
         if keys.contains(where: { !isSMCKey($0) }) {
             try checkDeadline()
+            let sampledAt = Date()
             for value in hidTemperatures() where keys.contains(value.name) && value.celsius.isFinite {
-                values[value.name] = (value.celsius, Date())
+                values[value.name] = (value.celsius, sampledAt)
             }
             try checkDeadline()
         }
@@ -290,7 +340,7 @@ public final class SMCDevice: FanControlDriver {
         return connection
     }
 
-    private func fanSnapshot(includeNames: Bool, checkDeadline: () throws -> Void = {}) throws -> HardwareSnapshot {
+    private func fanSnapshot(includeNames: Bool, includeRPM: Bool = true, checkDeadline: () throws -> Void = {}) throws -> HardwareSnapshot {
         let connection = try openConnection()
         let now = Date()
         try checkDeadline()
@@ -301,7 +351,7 @@ public final class SMCDevice: FanControlDriver {
         let fans = try (0..<(fanCountKnown ? Int(countValue ?? 0) : 0)).map { index in
             try checkDeadline()
             let id = "F" + String(index, radix: 16, uppercase: true)
-            let fan = try readFan(id: id, connection: connection, at: now, includeName: includeNames, checkDeadline: checkDeadline)
+            let fan = try readFan(id: id, connection: connection, at: now, includeName: includeNames, includeRPM: includeRPM, checkDeadline: checkDeadline)
             try checkDeadline()
             if fan.controlSupported { supportedFans.insert(id) }
             return fan
@@ -311,10 +361,11 @@ public final class SMCDevice: FanControlDriver {
                                 sensors: [], timestamp: now, fanCountKnown: fanCountKnown, notice: notice)
     }
 
-    private func readFan(id: String, connection: any SMCTransport, at now: Date, includeName: Bool = false,
+    private func readFan(id: String, connection: any SMCTransport, at now: Date, includeName: Bool = false, includeRPM: Bool = true,
                          checkDeadline: () throws -> Void = {}) throws -> FanReading {
-        let rpm = connection.number(id + "Ac").flatMap { (0...30_000).contains($0) ? $0 : nil }
+        let rpm = includeRPM ? connection.number(id + "Ac").flatMap { (0...30_000).contains($0) ? $0 : nil } : nil
         try checkDeadline()
+        let controlStarted = Date(), phaseStarted = uptime()
         var modeValue: SMCFanControl.Value?, targetValue: SMCFanControl.Value?
         let control = SMCFanControl.discover(fanID: id) { key in
             let value = try? connection.read(key)
@@ -322,6 +373,8 @@ public final class SMCDevice: FanControlDriver {
             return value
         }
         try checkDeadline()
+        if !includeRPM, uptime() - phaseStarted > 3 { throw ControlError.samplingInterrupted }
+        controlDescriptors[id] = control
         let mode = control.flatMap { control in
             modeValue.flatMap { control.mode(from: $0) }
         }
@@ -341,7 +394,7 @@ public final class SMCDevice: FanControlDriver {
         var fan = FanReading(id: id, name: name, rpm: rpm, minimum: minimum,
                              maximum: maximum, mode: mode,
                              target: mode == .fixed ? targetValue.flatMap { SMCCodec.decode(type: $0.type, bytes: $0.bytes) } : nil,
-                             sampledAt: rpm == nil ? nil : now)
+                             sampledAt: rpm == nil ? nil : now, controlSampledAt: controlStarted)
         if let control, let range = fan.validRange, control.supports(range: range) { fan.controlSupported = true }
         return fan
     }
@@ -355,40 +408,63 @@ public final class SMCDevice: FanControlDriver {
     }
 
     public func setTarget(fanID: String, rpm: Double) throws {
+        try setTarget(fanID: fanID, rpm: rpm, beforeWrite: {})
+    }
+
+    /// 在模式或目标转速写入前重新验证当前控制意图。 / Revalidate control intent immediately before writing the mode or target.
+    public func setTarget(fanID: String, rpm: Double, beforeWrite: () throws -> Void) throws {
         guard allowWrites else { throw ControlError.readOnly }
+        var confirmed = false
+        defer { if !confirmed { controlFanMetadata = nil; controlDescriptors = [:] } }
         guard SMCFanControl.fanIndex(fanID) != nil else { throw ControlError.missingFan }
         let connection = try openConnection()
-        let fan = try readFan(id: fanID, connection: connection, at: Date())
-        guard fan.controlSupported, let control = SMCFanControl.discover(fanID: fanID, read: { try? connection.read($0) }) else {
-            throw ControlError.unsupportedFan
+        let range: ClosedRange<Double>
+        let control: SMCFanControl
+        if let cached = controlFanMetadata, uptime() >= cached.uptime, uptime() - cached.uptime < 300,
+           let fan = cached.fans.first(where: { $0.id == fanID }), let valid = fan.validRange,
+           let descriptor = controlDescriptors[fanID] {
+            range = valid; control = descriptor
+        } else {
+            let fan = FanReading(id: fanID, name: fanID, rpm: nil, minimum: connection.number(fanID + "Mn"), maximum: connection.number(fanID + "Mx"))
+            guard let valid = fan.validRange,
+                  let descriptor = SMCFanControl.discover(fanID: fanID, read: { try? connection.read($0) }),
+                  descriptor.supports(range: valid) else { throw ControlError.unsupportedFan }
+            range = valid; control = descriptor
         }
-        guard let range = fan.validRange, rpm.isFinite, range.contains(rpm),
+        guard rpm.isFinite, range.contains(rpm),
               let payload = control.targetBytes(rpm: rpm) else { throw ControlError.invalidRPM }
         let current = try connection.read(control.modeKey)
         guard let modeBytes = control.modeBytes(manual: true, current: current) else { throw HardwareError.invalidResponse }
-        // 不修改 Ftst，不绕过系统热管理，只修改当前风扇的直接控制接口。
-        if control.mode(from: current) != .fixed { try connection.write(control.modeKey, bytes: modeBytes) }
+        if control.mode(from: current) != .fixed {
+            try beforeWrite()
+            try connection.write(control.modeKey, bytes: modeBytes)
+            // 模式写入可能异步生效，固件在手动模式生效前可以拒绝目标转速。
+            guard connection.confirmMode(control, expected: .fixed) else { throw HardwareError.invalidResponse }
+        }
+        try beforeWrite()
         try connection.write(control.targetKey, bytes: payload)
-        guard connection.confirmMode(control, expected: .fixed),
-              connection.confirmValue(control.targetKey, target: rpm, tolerance: 1) else {
+        guard connection.confirmValue(control.targetKey, target: rpm, tolerance: 1),
+              connection.confirmMode(control, expected: .fixed) else {
             throw HardwareError.invalidResponse
         }
+        confirmed = true
     }
 
     public func restoreAutomatic(fanID: String) throws {
         guard allowWrites else { throw ControlError.readOnly }
         guard SMCFanControl.fanIndex(fanID) != nil else { throw ControlError.missingFan }
         let connection = try openConnection()
-        guard let control = SMCFanControl.discover(fanID: fanID, read: { try? connection.read($0) }),
+        guard let control = SMCFanControl.discover(fanID: fanID, allowModeOnly: true, read: { try? connection.read($0) }),
               let modeBytes = control.modeBytes(manual: false, current: try connection.read(control.modeKey)) else {
             throw ControlError.unsupportedFan
         }
         try connection.write(control.modeKey, bytes: modeBytes)
-        // Apple Silicon 的直接模式恢复沿用目标归零。
+        // 先确认系统接管，避免手动模式仍生效时写入零转速。
+        guard connection.confirmMode(control, expected: .automatic) else { throw HardwareError.invalidResponse }
         if let zero = control.targetBytes(rpm: 0) {
             try connection.write(control.targetKey, bytes: zero)
+            guard connection.confirmMode(control, expected: .automatic) else { throw HardwareError.invalidResponse }
         }
-        guard connection.confirmMode(control, expected: .automatic) else { throw HardwareError.invalidResponse }
     }
 }
 
@@ -401,6 +477,17 @@ public actor SMCReader {
     public func refreshTemperatureCatalog() { device.refreshTemperatureCatalog() }
     public func sample() throws -> HardwareSnapshot { try device.snapshot() }
     public func sample(temperatureSources: [ControlTemperatureSource]) throws -> HardwareSnapshot {
-        try device.controlSnapshot(temperatureSources: temperatureSources)
+        var control = try device.controlSnapshot(temperatureSources: temperatureSources)
+        let telemetry = try device.telemetrySnapshot(temperatureSources: [])
+        for index in control.fans.indices {
+            if let reading = telemetry.fans.first(where: { $0.id == control.fans[index].id }) {
+                control.fans[index].rpm = reading.rpm
+                control.fans[index].sampledAt = reading.sampledAt
+            }
+        }
+        return control
+    }
+    public func sampleTelemetry(temperatureSources: [ControlTemperatureSource]) throws -> HardwareSnapshot {
+        try device.telemetrySnapshot(temperatureSources: temperatureSources)
     }
 }

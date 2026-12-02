@@ -38,20 +38,28 @@ public enum PolicyValidator {
     }
 }
 
-/// 每个控制会话单独持有；降速需三个连续新样本，升速即时响应。
+/// 每个会话单独平滑目标。 / Smooth target changes independently for each session.
 public struct RampState: Sendable {
     private var previous: Double?
     private var lowerSamples = 0
     private var lastSample: Date?
     public init() {}
 
-    public mutating func update(target: Double, sampleTime: Date) -> Double {
+    /// 忽略温控目标的小幅抖动，降速需要三个连续新样本，全速立即响应。 / Suppress small thermal changes, require three new samples to slow down, and apply maximum cooling immediately.
+    public mutating func update(target: Double, sampleTime: Date, fanRange: ClosedRange<Double>? = nil) -> Double {
         guard target.isFinite else { return previous ?? 0 }
         guard lastSample != sampleTime else { return previous ?? target }
         lastSample = sampleTime
-        if let previous, target < previous {
-            lowerSamples += 1
-            if lowerSamples < 3 { return previous }
+        if let previous {
+            if let fanRange, target != fanRange.upperBound,
+               abs(previous - target) < min(100, (fanRange.upperBound - fanRange.lowerBound) * 0.01) {
+                lowerSamples = 0
+                return previous
+            }
+            if target < previous {
+                lowerSamples += 1
+                if lowerSamples < 3 { return previous }
+            }
         }
         lowerSamples = 0
         previous = target

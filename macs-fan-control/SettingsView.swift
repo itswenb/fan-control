@@ -152,21 +152,26 @@ struct MenuBarView: View {
             Button(store.text("恢复自动", "Restore Automatic")) { store.restoreAutomatic() }
                 .disabled(!store.hasCustomControl && !store.recoveryUnconfirmed && !store.controlPending)
             }
-            Toggle(store.text("禁止休眠（含合盖）", "Prevent sleep (including lid close)"), isOn: Binding(
-                get: { store.sleepControl.isOn },
-                set: { store.setSleepInhibition($0) }
-            ))
-            .toggleStyle(.switch)
-            .disabled(store.helperInstalling || store.sleepControl.pending || store.isSuspended)
-            if store.helperInstalling || store.sleepControl.pending {
+            Picker(store.text("防休眠", "Sleep prevention"), selection: Binding(
+                get: { store.sleepMode },
+                set: { mode in Task { await store.setSleepMode(mode) } }
+            )) {
+                Text(store.text("关闭", "Off")).tag(SleepPreventionMode.off)
+                Text(store.text("保持唤醒", "Keep Awake")).tag(SleepPreventionMode.keepAwake)
+                Text(store.text("包括合盖", "Include Closed Lid")).tag(SleepPreventionMode.includingClosedLid)
+                    .disabled(store.helperInstalling)
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .disabled(store.sleepModeChanging || store.sleepControl.pending || store.isSuspended ||
+                      (store.helperInstalling && store.sleepControl.needsRelease))
+            if store.sleepModeChanging || store.sleepControl.pending || (store.helperInstalling && store.sleepControl.needsRelease) {
                 Label(store.text("正在更新电源状态…", "Updating power state…"), systemImage: "clock")
                     .font(.caption).foregroundStyle(.secondary)
-            } else if let detail = store.sleepActionError ?? store.sleepControl.message {
+            } else if let detail = store.sleepActionError ?? (store.sleepMode != .keepAwake ? store.sleepControl.message : nil) {
                 Text(detail).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             } else {
-                Text(store.sleepControl.status?.externallyDisabled == true
-                     ? store.text("系统已由其他工具禁止休眠。", "Sleep is already disabled by another utility.")
-                     : store.text("合盖时关闭内屏与键盘背光；低电量、高热或退出时恢复睡眠。开启期间也会阻止手动睡眠。", "Turns off built-in backlights when closed. Ends on low battery, heat or quit. Also blocks manual sleep."))
+                Text(sleepModeDescription)
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Button(store.text("检查更新…", "Check for Updates…")) { updater.checkForUpdates() }
@@ -195,6 +200,20 @@ struct MenuBarView: View {
             #endif
             .onAppear { store.setMenuPresented(true) }
             .onDisappear { store.setMenuPresented(false) }
+    }
+
+    private var sleepModeDescription: String {
+        if store.sleepControl.status?.externallyDisabled == true {
+            return store.text("系统已由其他工具禁止休眠。", "Sleep is already disabled by another utility.")
+        }
+        switch store.sleepMode {
+        case .off:
+            return store.text("「保持唤醒」仅阻止闲置休眠。「包括合盖」需要控制服务。", "Keep Awake prevents idle sleep. Include Closed Lid requires the control service.")
+        case .keepAwake:
+            return store.text("屏幕仍可熄灭，合盖和手动休眠照常。", "The display can turn off. Closing the lid and manual sleep still work.")
+        case .includingClosedLid:
+            return store.text("合盖时关闭内屏与键盘背光。此模式也会阻止手动休眠，低电量、高热或退出时结束。", "Turns off built-in backlights when closed. This mode also blocks manual sleep and ends on low battery, high heat or quit.")
+        }
     }
 
     private func showMainWindow() {

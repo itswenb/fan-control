@@ -15,13 +15,16 @@ public struct FanReading: Identifiable, Codable, Sendable, Equatable {
     public var mode: FanMode?
     public var target: Double?
     public var sampledAt: Date?
+    public var controlSampledAt: Date?
     public var controlSupported: Bool
 
     public init(id: String, name: String, rpm: Double?, minimum: Double?, maximum: Double?,
-                mode: FanMode? = nil, target: Double? = nil, sampledAt: Date? = nil, controlSupported: Bool = false) {
+                mode: FanMode? = nil, target: Double? = nil, sampledAt: Date? = nil, controlSupported: Bool = false,
+                controlSampledAt: Date? = nil) {
         self.id = id; self.name = name; self.rpm = rpm; self.minimum = minimum
         self.maximum = maximum; self.mode = mode; self.target = target; self.sampledAt = sampledAt
         self.controlSupported = controlSupported
+        self.controlSampledAt = controlSampledAt
     }
 
     public var validRange: ClosedRange<Double>? {
@@ -33,6 +36,12 @@ public struct FanReading: Identifiable, Codable, Sendable, Equatable {
     public func isFresh(at now: Date) -> Bool {
         guard let sampledAt, let rpm, rpm.isFinite, rpm >= 0 else { return false }
         return (0...3).contains(now.timeIntervalSince(sampledAt))
+    }
+
+    /// 控制反馈不依赖 RPM 是否可读。 / Control feedback freshness is independent of RPM telemetry.
+    public func isControlFresh(at now: Date) -> Bool {
+        guard let date = controlSampledAt ?? sampledAt, mode != nil else { return false }
+        return (0...3).contains(now.timeIntervalSince(date))
     }
 }
 

@@ -14,6 +14,8 @@ private final class MemorySMC: SMCTransport {
     var reopens = 0
     var onReopen: (() -> Void)?
     var onRead: ((String) -> Void)?
+    var modeWriteDelayReads = 0
+    private var pendingModes: [String: (readsRemaining: Int, bytes: [UInt8])] = [:]
 
     init() {
         values["FNum"] = ("ui8 ", [2])
@@ -35,13 +37,30 @@ private final class MemorySMC: SMCTransport {
         if unavailableOnNextRead.remove(key) != nil { cachedUnavailable.insert(key) }
         guard !cachedUnavailable.contains(key) else { throw HardwareError.invalidResponse }
         if let transient = transientValues.removeValue(forKey: key) { return transient }
+        if var pending = pendingModes[key] {
+            if pending.readsRemaining == 0 {
+                values[key] = ("ui8 ", pending.bytes)
+                pendingModes.removeValue(forKey: key)
+            } else {
+                pending.readsRemaining -= 1
+                pendingModes[key] = pending
+            }
+        }
         guard let value = values[key] else { throw HardwareError.invalidResponse }
         return value
     }
     func write(_ key: String, bytes: [UInt8]) throws {
         writes.append(key)
         guard let value = values[key] else { throw HardwareError.invalidResponse }
-        if !ignoreWrites { values[key] = (value.type, bytes) }
+        guard !ignoreWrites else { return }
+        if key.hasSuffix("Tg"), pendingModes.keys.contains(where: { $0.prefix(2) == key.prefix(2) }) {
+            throw HardwareError.invalidResponse
+        }
+        if modeWriteDelayReads > 0, key.hasSuffix("md") || key.hasSuffix("Md") {
+            pendingModes[key] = (modeWriteDelayReads, bytes)
+        } else {
+            values[key] = (value.type, bytes)
+        }
     }
     func reopen() throws {
         reopens += 1
@@ -57,6 +76,72 @@ private final class SamplingJournal: ControlJournal {
 }
 
 struct ControlSamplingTests {
+    @Test func confirmedWritesReuseCapabilitiesAndTelemetryDoesNotReadControlKeys() throws {
+        let smc = MemorySMC()
+        let device = SMCDevice(allowWrites: true, connection: smc, monitoringTemperatures: { _ in [] })
+        _ = try device.controlSnapshot(temperatureSources: [])
+        smc.reads = []
+        try device.setTarget(fanID: "F0", rpm: 3_000)
+        #expect(!smc.reads.contains("F0Mn") && !smc.reads.contains("F0Mx") && !smc.reads.contains("F0Ac"))
+        #expect(smc.number("F0Tg") == 3_000 && smc.values["F0md"]?.bytes == [1])
+        smc.reads = []
+        let snapshot = try device.telemetrySnapshot(temperatureSources: [])
+        #expect(smc.reads == ["F0Ac", "F1Ac"])
+        #expect(snapshot.fans.allSatisfy { $0.rpm == 2_000 && $0.isFresh(at: Date()) && $0.mode == nil })
+    }
+
+    @Test(arguments: [true, false])
+    func targetWriteWaitsForModeToTakeEffect(manual: Bool) throws {
+        let smc = MemorySMC()
+        smc.modeWriteDelayReads = 2
+        if !manual {
+            smc.values["F0md"] = ("ui8 ", [1])
+            smc.set("F0Tg", 2_800)
+        }
+        let device = SMCDevice(allowWrites: true, connection: smc, monitoringTemperatures: { _ in [] })
+        if manual { try device.setTarget(fanID: "F0", rpm: 3_000) }
+        else { try device.restoreAutomatic(fanID: "F0") }
+        #expect(smc.writes == ["F0md", "F0Tg"])
+        #expect(smc.values["F0md"]?.bytes == [manual ? 1 : 0])
+        #expect(smc.number("F0Tg") == (manual ? 3_000 : 0))
+    }
+
+    @Test(arguments: [true, false])
+    func cancellationDuringSMCReadPreventsFurtherWrites(afterModeWrite: Bool) throws {
+        let smc = MemorySMC()
+        smc.modeWriteDelayReads = 2
+        var cancelled = false
+        smc.onRead = { [weak smc] key in
+            if key == "F0md", !afterModeWrite || smc?.writes.contains("F0md") == true { cancelled = true }
+        }
+        let device: any FanControlDriver = SMCDevice(allowWrites: true, connection: smc, monitoringTemperatures: { _ in [] })
+
+        #expect(throws: SessionError.notOwner) {
+            try device.setTarget(fanID: "F0", rpm: 3_000, beforeWrite: {
+                if cancelled { throw SessionError.notOwner }
+            })
+        }
+
+        #expect(smc.writes == (afterModeWrite ? ["F0md"] : []) && smc.number("F0Tg") == 0)
+    }
+
+    @Test func controlReadsReuseFanCapabilitiesButRecheckModeAndTarget() throws {
+        let smc = MemorySMC()
+        var clock: TimeInterval = 0
+        let device = SMCDevice(allowWrites: true, connection: smc, monitoringTemperatures: { _ in [] }, uptime: { clock })
+        _ = try device.controlSnapshot(temperatureSources: [])
+        smc.reads = []
+        smc.values["F0md"] = ("ui8 ", [1])
+        smc.set("F0Tg", 4_500)
+        let current = try device.controlSnapshot(temperatureSources: [])
+        #expect(!smc.reads.contains("FNum") && !smc.reads.contains("F0Mn") && !smc.reads.contains("F0Mx"))
+        #expect(current.fans[0].mode == .fixed && current.fans[0].target == 4_500)
+        clock = 301
+        smc.reads = []
+        _ = try device.controlSnapshot(temperatureSources: [])
+        #expect(smc.reads.contains("FNum") && smc.reads.contains("F0Mx"))
+    }
+
     @Test func monitoringReusesLibraryCatalogAndReadsFreshValuesWithoutScanning() throws {
         let smc = MemorySMC()
         var catalogCalls = 0
@@ -101,11 +186,12 @@ struct ControlSamplingTests {
         try session.apply([FanPolicy(fanID: "F0", mode: .fixed, rpm: 6_000)], client: client, uptime: 10, now: Date())
         let initialWrites = smc.writes
         for uptime in 11...30 {
-            session.heartbeat(client: client, uptime: Double(uptime))
             session.tick(uptime: Double(uptime), now: Date())
         }
         #expect(session.status.owner == client)
         #expect(smc.writes == initialWrites)
+        try session.apply([FanPolicy(fanID: "F0", mode: .fixed, rpm: 5_975)], client: client, uptime: 31, now: Date())
+        #expect(smc.number("F0Tg") == 5_975 && smc.writes == initialWrites + ["F0Tg"])
         try session.release(client: client)
         #expect(session.status.owner == nil)
         #expect(monitoringCalls == 0 && hidCalls == 0)
@@ -127,6 +213,37 @@ struct ControlSamplingTests {
         #expect(smc.reads.allSatisfy { ["F0Tg", "F0md"].contains($0) })
         #expect(monitoringCalls == 0)
         #expect(smc.values["F0md"]?.bytes == [0])
+    }
+
+    @Test(arguments: ["F0md", "F0Md"])
+    func missingTargetDoesNotPreventModeOnlyRecovery(modeKey: String) throws {
+        let smc = MemorySMC(), journal = SamplingJournal(), client = UUID()
+        if modeKey == "F0Md" { smc.values[modeKey] = smc.values.removeValue(forKey: "F0md") }
+        let device = SMCDevice(allowWrites: true, connection: smc, monitoringTemperatures: { _ in [] })
+        let session = try ControlSession(driver: device, journal: journal)
+        try session.apply([FanPolicy(fanID: "F0", mode: .fixed, rpm: 3_000)], client: client, uptime: 10, now: Date())
+        smc.values.removeValue(forKey: "F0Tg")
+        smc.modeWriteDelayReads = 2
+        smc.writes = []
+
+        try session.release(client: client)
+
+        #expect(smc.writes == [modeKey] && smc.values[modeKey]?.bytes == [0])
+        #expect(session.status.owner == nil && !session.status.recoveryBlocked && journal.fans.isEmpty)
+    }
+
+    @Test func missingModeKeepsRecoveryPendingWithoutWritingTarget() throws {
+        let smc = MemorySMC(), journal = SamplingJournal(), client = UUID()
+        let device = SMCDevice(allowWrites: true, connection: smc, monitoringTemperatures: { _ in [] })
+        let session = try ControlSession(driver: device, journal: journal)
+        try session.apply([FanPolicy(fanID: "F0", mode: .fixed, rpm: 3_000)], client: client, uptime: 10, now: Date())
+        smc.values.removeValue(forKey: "F0md")
+        smc.writes = []
+
+        #expect(throws: SessionError.recoveryRequired) { try session.release(client: client) }
+
+        #expect(smc.writes.isEmpty && smc.number("F0Tg") == 3_000)
+        #expect(session.status.recoveryBlocked && journal.fans == ["F0"])
     }
 
     @Test func selectedAverageSharesReadsAndSkipsUnrelatedTemperatures() throws {
@@ -155,7 +272,6 @@ struct ControlSamplingTests {
         let writes = smc.writes
         smc.reads = []
         smc.transientValues["Tp09"] = ("flt ", [0, 0, 0, 0])
-        session.heartbeat(client: client, uptime: 11)
         session.tick(uptime: 11, now: Date())
         #expect(session.status.owner == client)
         #expect(smc.writes == writes)
@@ -163,6 +279,31 @@ struct ControlSamplingTests {
         #expect(smc.reads.filter { $0 == "Tp09" }.count == 2)
         #expect(!smc.reads.contains("Tg05"))
         #expect(smc.reopens == 1)
+    }
+
+    @Test func sensorTargetsIgnoreJitterButFollowSustainedChangesAndReachMaximumImmediately() throws {
+        let smc = MemorySMC(), client = UUID()
+        let device = SMCDevice(allowWrites: true, connection: smc, monitoringTemperatures: { _ in [] })
+        let session = try ControlSession(driver: device, journal: SamplingJournal())
+        let source = ControlTemperatureSource(id: "Tp01", group: .cpu, keys: ["Tp01"])
+        let policy = FanPolicy(fanID: "F0", mode: .sensor, sensorID: source.id, low: 40, high: 80)
+        try session.apply([policy], temperatureSources: [source], client: client, uptime: 10, now: Date())
+        #expect(smc.number("F0Tg") == 3_600)
+        smc.writes = []
+
+        let steps: [(temperature: Double, target: Double)] = [
+            (60.25, 3_600), (59.8, 3_600), (60.2, 3_600), (59.9, 3_600),
+            (65, 4_200), (55, 4_200), (55, 4_200), (64.9, 4_200),
+            (55, 4_200), (55, 4_200), (55, 3_000),
+            (79.75, 5_970), (80, 6_000)
+        ]
+        for (index, (temperature, target)) in steps.enumerated() {
+            smc.set("Tp01", temperature)
+            session.tick(uptime: 11 + Double(index), now: Date())
+            #expect(smc.number("F0Tg") == target, "\(temperature) °C at sample \(index + 1)")
+        }
+        #expect(session.status.owner == client)
+        #expect(smc.writes == Array(repeating: "F0Tg", count: 4))
     }
 
     @Test func slowSamplingHoldsMaximumUntilFreshReadingsReturn() throws {
@@ -176,7 +317,6 @@ struct ControlSamplingTests {
         smc.reads = []; smc.writes = []
         smc.set("Tp09", 0)
         smc.onRead = { key in if key == "Tp09" { clock = 4 } }
-        session.heartbeat(client: client, uptime: 11)
         session.tick(uptime: 11, now: Date())
         #expect(session.status.owner == client && session.status.message?.contains("暂时全速") == true)
         #expect(smc.reopens == 0 && smc.reads.filter { $0 == "Tp09" }.count == 1)
@@ -184,32 +324,24 @@ struct ControlSamplingTests {
         #expect(smc.number("F0Tg") == 6_000)
         smc.onRead = nil
         smc.set("Tp09", 50)
-        session.heartbeat(client: client, uptime: 12)
         session.tick(uptime: 12, now: Date())
         #expect(session.status.owner == client && session.status.message == nil)
         #expect(smc.number("F0Tg") == 6_000)
-        session.heartbeat(client: client, uptime: 13)
         session.tick(uptime: 13, now: Date())
         #expect(smc.number("F0Tg") == 6_000)
-        session.heartbeat(client: client, uptime: 14)
         session.tick(uptime: 14, now: Date())
         #expect((smc.number("F0Tg") ?? 6_000) < 6_000)
     }
 
-    @Test func slowFanReadSkipsTemperatureSampling() throws {
+    @Test func slowStaticDiscoveryDoesNotConsumeFreshTemperatureBudget() throws {
         let smc = MemorySMC()
         var clock: TimeInterval = 0
         let device = SMCDevice(allowWrites: true, connection: smc, monitoringTemperatures: { _ in [] }, uptime: { clock })
         smc.onRead = { key in if key == "FNum" { clock = 4 } }
         let source = ControlTemperatureSource(id: "Tp01", group: .cpu, keys: ["Tp01"])
-        do {
-            _ = try device.controlSnapshot(temperatureSources: [source])
-            Issue.record("Slow fan sampling must fail")
-        } catch ControlError.samplingInterrupted {
-        } catch {
-            Issue.record("Unexpected error: \(error)")
-        }
-        #expect(!smc.reads.contains("Tp01") && smc.reopens == 0 && smc.writes.isEmpty)
+        let snapshot = try device.controlSnapshot(temperatureSources: [source])
+        #expect(snapshot.sensors[0].celsius == 60)
+        #expect(smc.reads.contains("Tp01") && smc.reopens == 0 && smc.writes.isEmpty)
     }
 
     @Test func slowFallbackRestoresAutomaticAndMayResumeAfterConfirmation() throws {
@@ -223,9 +355,8 @@ struct ControlSamplingTests {
         smc.writes = []
         smc.onRead = { key in
             if key == "Tp01" { clock = 4 }
-            else if key == "FNum" && clock >= 4 { clock = 8 }
+            else if key == "F0md" && clock >= 4 { clock += 4 }
         }
-        session.heartbeat(client: client, uptime: 11)
         session.tick(uptime: 11, now: Date())
         #expect(session.status.owner == nil && session.status.recoveryReason == .samplingInterrupted)
         #expect(session.status.recoveryReason?.permitsAutomaticResume == true)
@@ -243,19 +374,20 @@ struct ControlSamplingTests {
         try session.apply([policy], temperatureSources: [source], client: client, uptime: 10, now: Date())
         smc.writes = []
         smc.onRead = { key in if key == "Tp01" { clock = 4; connected = false } }
-        session.heartbeat(client: client, uptime: 11)
         session.tick(uptime: 11, now: Date(), ownerConnected: { connected })
         #expect(session.status.owner == nil && session.status.recoveryReason == .disconnected)
         #expect(smc.values["F0md"]?.bytes == [0] && smc.writes == ["F0md", "F0Tg"] && journal.fans.isEmpty)
     }
 
-    @Test func slowRPMReadSkipsRemainingFanReads() throws {
+    @Test func controlSnapshotNeverWaitsForRPMTelemetry() throws {
         let smc = MemorySMC()
         var clock: TimeInterval = 0
         let device = SMCDevice(allowWrites: true, connection: smc, monitoringTemperatures: { _ in [] }, uptime: { clock })
         smc.onRead = { key in if key == "F0Ac" { clock = 4 } }
-        #expect(throws: ControlError.samplingInterrupted) { try device.controlSnapshot(temperatureSources: []) }
-        #expect(smc.reads == ["FNum", "F0Ac"] && smc.writes.isEmpty)
+        let snapshot = try device.controlSnapshot(temperatureSources: [])
+        #expect(!smc.reads.contains("F0Ac") && !smc.reads.contains("F1Ac"))
+        #expect(snapshot.fans.allSatisfy { $0.rpm == nil && $0.isControlFresh(at: Date()) })
+        #expect(smc.writes.isEmpty)
     }
 
     @Test func slowPreflightNeverWritesAndCanRetryWhenSamplingRecovers() throws {
@@ -264,7 +396,7 @@ struct ControlSamplingTests {
         let device = SMCDevice(allowWrites: true, connection: smc, monitoringTemperatures: { _ in [] }, uptime: { clock })
         let session = try ControlSession(driver: device, journal: journal)
         let policy = FanPolicy(fanID: "F0", mode: .fixed, rpm: 3_000)
-        smc.onRead = { key in if key == "FNum" { clock = 4 } }
+        smc.onRead = { key in if key == "F0md" { clock = 4 } }
         do {
             try session.apply([policy], client: client, uptime: 10, now: Date())
             Issue.record("Slow preflight must fail")
@@ -292,7 +424,6 @@ struct ControlSamplingTests {
                     smc.writes = []
                     smc.set("Tp01", 80)
                     smc.onRead = { key in if key == "Tp01" { Thread.sleep(forTimeInterval: 3.1) } }
-                    session.heartbeat(client: client, uptime: 11)
                     session.tick(uptime: 11, now: Date())
                     continuation.resume(returning: (session.status.owner == client && session.status.message?.contains("暂时全速") == true,
                                                     smc.number("F0Tg") == 6_000 && journal.fans == ["F0"], smc.writes))
@@ -313,7 +444,6 @@ struct ControlSamplingTests {
         try session.apply([policy], temperatureSources: [source], client: client, uptime: 10, now: Date())
         let writes = smc.writes
         smc.unavailableOnNextRead.insert("Tp09")
-        session.heartbeat(client: client, uptime: 11)
         session.tick(uptime: 11, now: Date())
         #expect(smc.reopens == 1 && smc.cachedUnavailable.isEmpty)
         #expect(session.status.owner == client && smc.writes == writes)
@@ -328,11 +458,10 @@ struct ControlSamplingTests {
         try session.apply([policy], temperatureSources: [source], client: client, uptime: 10, now: Date())
         smc.transientValues["Tp01"] = ("flt ", [0, 0, 0, 0])
         smc.onReopen = { smc.set("F0Tg", 5_000) }
-        session.heartbeat(client: client, uptime: 11)
         session.tick(uptime: 11, now: Date())
         #expect(smc.reopens == 1)
         #expect(session.status.owner == nil && session.status.policies.isEmpty)
-        #expect(smc.values["F0md"]?.bytes == [0])
+        #expect(smc.values["F0md"]?.bytes == [1] && smc.number("F0Tg") == 5_000)
         smc.onReopen = nil
     }
 
@@ -385,7 +514,6 @@ struct ControlSamplingTests {
         try session.apply([FanPolicy(fanID: "F0", mode: .sensor, sensorID: SensorCatalog.cpuAverageKey, low: 40, high: 80)],
                           temperatureSources: sources, client: client, uptime: 10, now: Date())
         smc.set("Tp09", value)
-        session.heartbeat(client: client, uptime: 11)
         session.tick(uptime: 11, now: Date())
         #expect(session.status.owner == nil)
         #expect(session.status.recoveryReason == .controlFailure)
@@ -416,6 +544,17 @@ struct ControlSamplingTests {
         smc.ignoreWrites = true
         let writable = SMCDevice(allowWrites: true, connection: smc, monitoringTemperatures: { _ in [] })
         #expect(throws: HardwareError.self) { try writable.setTarget(fanID: "F0", rpm: 3_000) }
+        #expect(smc.writes == ["F0md"])
+
+        smc.writes = []
+        smc.values["F0md"] = ("ui8 ", [1])
+        smc.set("F0Tg", 3_000)
+        #expect(throws: HardwareError.self) { try writable.restoreAutomatic(fanID: "F0") }
+        #expect(smc.writes == ["F0md"] && smc.number("F0Tg") == 3_000)
+
+        smc.writes = []
+        #expect(throws: HardwareError.self) { try writable.setTarget(fanID: "F0", rpm: 3_400) }
+        #expect(smc.writes == ["F0Tg"] && smc.number("F0Tg") == 3_000)
     }
 
     @Test(arguments: [(SensorCatalog.cpuAverageKey, SensorGroup.cpu), (SensorCatalog.gpuAverageKey, .gpu),

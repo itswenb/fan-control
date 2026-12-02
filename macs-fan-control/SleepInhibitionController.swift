@@ -194,6 +194,13 @@ final class SleepInhibitionController {
             }
         } catch {
             guard expected == revision else { return }
+            if let clientError = error as? HelperClientError, clientError.isUnconfirmedStatus {
+                let waiting = "防休眠状态暂未确认，正在等待服务响应。"
+                if message != waiting { diagnostics?.event("app", "helper.status_unconfirmed", SleepDiagnosticLog.describe(error)) }
+                message = waiting
+                onChange?()
+                return
+            }
             if message != error.localizedDescription { diagnostics?.event("app", "helper.poll_failed", SleepDiagnosticLog.describe(error), error: true) }
             if needsRelease { disconnected() }
             message = error.localizedDescription
