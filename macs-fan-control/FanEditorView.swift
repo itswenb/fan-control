@@ -174,17 +174,17 @@ struct FanEditorView: View {
                 thresholdField(title: store.text("开始加速", "Start increasing"), value: $low)
                 thresholdField(title: store.text("达到最高转速", "Reach full speed"), value: $high)
             }
-            if let range = fan.validRange, let lowValue = policy.low, let highValue = policy.high,
+            if fan.controlSupported, fan.validRange != nil, let lowValue = policy.low, let highValue = policy.high,
                lowValue.isFinite, highValue.isFinite, highValue > lowValue {
                 Chart {
-                    ForEach(Array(curvePoints(low: lowValue, high: highValue, range: range).enumerated()), id: \.offset) { _, point in
+                    ForEach(Array(curvePoints(low: lowValue, high: highValue).enumerated()), id: \.offset) { _, point in
                         LineMark(x: .value("Temperature", editingUnit.display(point.0)), y: .value("RPM", point.1))
                             .foregroundStyle(Color.accentColor).lineStyle(StrokeStyle(lineWidth: 2))
                     }
                 }
                 .chartYAxisLabel("RPM", alignment: .trailing).chartXAxisLabel(editingUnit.symbol, alignment: .trailing)
                 .frame(height: 110)
-                .accessibilityLabel(store.text("转速曲线：在两个阈值之间线性增加，之外保持最低或最高转速。", "Fan curve: linear increase between the thresholds, minimum and maximum speed outside them."))
+                .accessibilityLabel(store.text("转速曲线：在两个阈值之间由缓到快地增加，之外保持最低或最高转速。", "Fan curve: fan speed rises more quickly near the upper threshold and stays at minimum or maximum outside the thresholds."))
             } else {
                 RoundedRectangle(cornerRadius: 8).fill(.quaternary.opacity(0.4)).frame(height: 100)
                     .overlay { Text(store.text("设置两个温度阈值，预览调速曲线", "Set both thresholds to preview the fan curve")).font(.callout).foregroundStyle(.secondary) }
@@ -203,8 +203,12 @@ struct FanEditorView: View {
             }
         }
     }
-    private func curvePoints(low: Double, high: Double, range: ClosedRange<Double>) -> [(Double, Double)] {
-        [(low - 10, range.lowerBound), (low, range.lowerBound), (high, range.upperBound), (high + 10, range.upperBound)]
+    private func curvePoints(low: Double, high: Double) -> [(Double, Double)] {
+        let policy = self.policy
+        let temperatures = [low - 10, low] + (1..<24).map { low + (high - low) * Double($0) / 24 } + [high, high + 10]
+        return temperatures.compactMap { temperature in
+            PolicyValidator.target(for: policy, fan: fan, temperature: temperature).map { (temperature, $0) }
+        }
     }
     private func validate(_ action: () -> Void) {
         guard let snapshot = store.snapshot else { error = ControlError.missingFan.localizedDescription; return }

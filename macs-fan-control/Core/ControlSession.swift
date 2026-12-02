@@ -362,9 +362,11 @@ public final class ControlSession {
             }
             try checkBeforeWrite()
             let sensor = snapshot.sensors.first { $0.id == policy.sensorID }
-            guard let target = PolicyValidator.target(for: policy, fan: fan, temperature: sensor?.celsius) else { throw ControlError.invalidRPM }
+            let uptime = uptimeClock()
             var ramp = ramps[fan.id] ?? RampState()
-            let commanded = ramp.update(target: target, sampleTime: sensor?.sampledAt ?? now,
+            if samplingFallback { ramp.resetTemperatureTrend() }
+            guard let target = ramp.requestedTarget(for: policy, fan: fan, sensor: sensor, uptime: uptime) else { throw ControlError.invalidRPM }
+            let commanded = ramp.update(target: target, sampleTime: sensor?.sampledAt ?? now, uptime: uptime,
                                         fanRange: policy.mode == .sensor ? fan.validRange : nil)
             ramps[fan.id] = ramp
             // 所有权已在本轮读取中核对；目标未变化时无需再次写入和等待 SMC 锁存。
@@ -489,7 +491,7 @@ public final class ControlSession {
                 }
             }
             var ramp = RampState()
-            _ = ramp.update(target: maximum, sampleTime: Date())
+            _ = ramp.update(target: maximum, sampleTime: clock(), uptime: uptimeClock(), fanRange: fan.validRange)
             ramps[id] = ramp
         }
         samplingFallback = true

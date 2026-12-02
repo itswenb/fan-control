@@ -283,27 +283,29 @@ struct ControlSamplingTests {
 
     @Test func sensorTargetsIgnoreJitterButFollowSustainedChangesAndReachMaximumImmediately() throws {
         let smc = MemorySMC(), client = UUID()
+        var uptime: TimeInterval = 10
         let device = SMCDevice(allowWrites: true, connection: smc, monitoringTemperatures: { _ in [] })
-        let session = try ControlSession(driver: device, journal: SamplingJournal())
+        let session = try ControlSession(driver: device, journal: SamplingJournal(), uptimeClock: { uptime })
         let source = ControlTemperatureSource(id: "Tp01", group: .cpu, keys: ["Tp01"])
         let policy = FanPolicy(fanID: "F0", mode: .sensor, sensorID: source.id, low: 40, high: 80)
-        try session.apply([policy], temperatureSources: [source], client: client, uptime: 10, now: Date())
-        #expect(smc.number("F0Tg") == 3_600)
+        try session.apply([policy], temperatureSources: [source], client: client, uptime: uptime, now: Date())
+        #expect(smc.number("F0Tg")?.rounded() == 2_897)
         smc.writes = []
 
         let steps: [(temperature: Double, target: Double)] = [
-            (60.25, 3_600), (59.8, 3_600), (60.2, 3_600), (59.9, 3_600),
-            (65, 4_200), (55, 4_200), (55, 4_200), (64.9, 4_200),
-            (55, 4_200), (55, 4_200), (55, 3_000),
-            (79.75, 5_970), (80, 6_000)
+            (60.25, 2_897), (59.8, 2_897), (60.2, 2_897), (59.9, 2_897),
+            (65, 3_572), (55, 3_572), (55, 3_572), (64.9, 3_572),
+            (55, 3_572), (55, 3_572), (55, 3_472), (55, 3_372),
+            (79.75, 5_955), (80, 6_000)
         ]
         for (index, (temperature, target)) in steps.enumerated() {
             smc.set("Tp01", temperature)
-            session.tick(uptime: 11 + Double(index), now: Date())
-            #expect(smc.number("F0Tg") == target, "\(temperature) °C at sample \(index + 1)")
+            uptime += 1
+            session.tick(uptime: uptime, now: Date())
+            #expect(smc.number("F0Tg")?.rounded() == target, "\(temperature) °C at sample \(index + 1)")
         }
         #expect(session.status.owner == client)
-        #expect(smc.writes == Array(repeating: "F0Tg", count: 4))
+        #expect(smc.writes == Array(repeating: "F0Tg", count: 5))
     }
 
     @Test func slowSamplingHoldsMaximumUntilFreshReadingsReturn() throws {

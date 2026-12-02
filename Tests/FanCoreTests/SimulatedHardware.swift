@@ -22,6 +22,7 @@ struct SimulatedHardware: Sendable {
     public mutating func restore() { policies = []; ramps = [:] }
 
     public mutating func sample(at now: Date = Date()) -> HardwareSnapshot {
+        let uptime = ProcessInfo.processInfo.systemUptime
         let wave = sin(now.timeIntervalSinceReferenceDate / 18)
         let definitions: [(String, String, SensorGroup, Double)] = [
             ("demo.cpu", "CPU · 平均温度", .cpu, 48 + wave * 2),
@@ -44,15 +45,17 @@ struct SimulatedHardware: Sendable {
         for index in fans.indices {
             let fan = fans[index]
             let policy = policies.first { $0.fanID == fan.id }
-            let temperature = sensors.first { $0.id == policy?.sensorID }?.celsius
+            let sensor = sensors.first { $0.id == policy?.sensorID }
             var target = 1_800 + wave * 120
-            if let policy, policy.mode != .automatic,
-               let requested = PolicyValidator.target(for: policy, fan: fan, temperature: temperature) {
+            if let policy, policy.mode != .automatic {
                 var ramp = ramps[fan.id] ?? RampState()
-                target = ramp.update(target: requested, sampleTime: now)
-                ramps[fan.id] = ramp
-                fans[index].mode = policy.mode
-                fans[index].target = target
+                if let requested = ramp.requestedTarget(for: policy, fan: fan, sensor: sensor, uptime: uptime) {
+                    target = ramp.update(target: requested, sampleTime: now, uptime: uptime,
+                                         fanRange: policy.mode == .sensor ? fan.validRange : nil)
+                    ramps[fan.id] = ramp
+                    fans[index].mode = policy.mode
+                    fans[index].target = target
+                }
             }
             let value = (actual[fan.id] ?? target) + (target - (actual[fan.id] ?? target)) * 0.3
             actual[fan.id] = value

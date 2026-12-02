@@ -27,12 +27,15 @@ struct PolicyTests {
         try PolicyValidator.validate([FanPolicy(fanID: "F0", mode: .automatic)], in: hardware, at: now)
     }
 
-    @Test func curveClampsToHardwareRangeAndInterpolates() throws {
+    @Test func curveClampsToHardwareRangeAndRisesFasterNearFullSpeed() throws {
         let policy = FanPolicy(fanID: "F0", mode: .sensor, sensorID: "T0", low: 40, high: 80)
         let hardware = snapshot()
         try PolicyValidator.validate([policy], in: hardware, at: now)
         #expect(PolicyValidator.target(for: policy, fan: hardware.fans[0], temperature: 20) == 1_200)
-        #expect(PolicyValidator.target(for: policy, fan: hardware.fans[0], temperature: 60) == 3_600)
+        #expect(PolicyValidator.target(for: policy, fan: hardware.fans[0], temperature: 50) == 1_800)
+        let midpoint = try #require(PolicyValidator.target(for: policy, fan: hardware.fans[0], temperature: 60))
+        #expect(midpoint.rounded() == 2_897)
+        #expect(PolicyValidator.target(for: policy, fan: hardware.fans[0], temperature: 80) == 6_000)
         #expect(PolicyValidator.target(for: policy, fan: hardware.fans[0], temperature: 100) == 6_000)
     }
 
@@ -58,14 +61,18 @@ struct PolicyTests {
         #expect(throws: ControlError.invalidThresholds) { try PolicyValidator.validate([invalid], in: hardware, at: now) }
     }
 
-    @Test func rampOnlyCountsNewSamplesAndAcceleratesImmediately() {
+    @Test func rampFinishesDescentInsideDeadbandAndAcceleratesImmediately() {
         var ramp = RampState()
-        #expect(ramp.update(target: 4_000, sampleTime: now) == 4_000)
-        #expect(ramp.update(target: 2_000, sampleTime: now.addingTimeInterval(1)) == 4_000)
-        #expect(ramp.update(target: 2_000, sampleTime: now.addingTimeInterval(1)) == 4_000)
-        #expect(ramp.update(target: 2_000, sampleTime: now.addingTimeInterval(2)) == 4_000)
-        #expect(ramp.update(target: 2_000, sampleTime: now.addingTimeInterval(3)) == 2_000)
-        #expect(ramp.update(target: 6_000, sampleTime: now.addingTimeInterval(4)) == 6_000)
+        func update(_ target: Double, at elapsed: TimeInterval) -> Double {
+            ramp.update(target: target, sampleTime: now.addingTimeInterval(elapsed), uptime: elapsed, fanRange: 1_200...6_000)
+        }
+        #expect(update(4_000, at: 0) == 4_000)
+        #expect(update(3_850, at: 1) == 4_000)
+        #expect(update(3_850, at: 2) == 4_000)
+        #expect(update(3_850, at: 3.25) == 3_875)
+        #expect(update(3_850, at: 3.5) == 3_850)
+        #expect(update(5_980, at: 4) == 5_980)
+        #expect(update(6_000, at: 5) == 6_000)
     }
 
     @Test func unitRoundTripPreservesPhysicalTemperature() {

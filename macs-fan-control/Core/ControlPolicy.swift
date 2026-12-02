@@ -32,38 +32,95 @@ public enum PolicyValidator {
         case .sensor:
             guard let temperature, temperature.isFinite, let low = policy.low, let high = policy.high,
                   low.isFinite, high.isFinite, high > low else { return nil }
-            let ratio = min(1, max(0, (temperature - low) / (high - low)))
-            return range.lowerBound + ratio * (range.upperBound - range.lowerBound)
+            if temperature <= low { return range.lowerBound }
+            if temperature >= high { return range.upperBound }
+            let ratio = (temperature - low) / (high - low)
+            return range.lowerBound + pow(ratio, 1.5) * (range.upperBound - range.lowerBound)
         }
     }
 }
 
 /// 每个会话单独平滑目标。 / Smooth target changes independently for each session.
 public struct RampState: Sendable {
+    private static let maximumSampleGap: TimeInterval = 3
     private var previous: Double?
     private var lowerSamples = 0
     private var lastSample: Date?
+    private var lastUptime: TimeInterval?
+    private var temperatures: [(uptime: TimeInterval, celsius: Double)] = []
     public init() {}
 
-    /// 忽略温控目标的小幅抖动，降速需要三个连续新样本，全速立即响应。 / Suppress small thermal changes, require three new samples to slow down, and apply maximum cooling immediately.
-    public mutating func update(target: Double, sampleTime: Date, fanRange: ClosedRange<Double>? = nil) -> Double {
+    /// 温控模式根据持续升温提前调速。 / Anticipate sustained heating in sensor mode.
+    public mutating func requestedTarget(for policy: FanPolicy, fan: FanReading, sensor: SensorReading?,
+                                         uptime: TimeInterval) -> Double? {
+        guard policy.mode == .sensor, let temperature = sensor?.celsius, temperature.isFinite,
+              let sampledAt = sensor?.sampledAt, let high = policy.high, sampledAt != lastSample else {
+            return PolicyValidator.target(for: policy, fan: fan, temperature: sensor?.celsius)
+        }
+        if let previous = temperatures.last,
+           uptime <= previous.uptime || uptime - previous.uptime > Self.maximumSampleGap || lastSample.map({ sampledAt < $0 }) == true {
+            resetTemperatureTrend()
+        }
+        temperatures.removeAll { uptime - $0.uptime > 5 }
+        temperatures.append((uptime, temperature))
+        let headroom = max(0, high - temperature)
+        let lead = min(8 * heatingRate, 10, headroom * 0.5)
+        // 留出全速余量，让原始温度单独触发阈值保护。
+        return PolicyValidator.target(for: policy, fan: fan, temperature: temperature + lead)
+    }
+
+    mutating func resetTemperatureTrend() {
+        temperatures.removeAll(keepingCapacity: true)
+    }
+
+    private var heatingRate: Double {
+        guard temperatures.count >= 3, let first = temperatures.first, let last = temperatures.last,
+              last.uptime - first.uptime >= 2 else { return 0 }
+        let latest = temperatures.suffix(3)
+        // 单次跳变以及跳变后的持平不会产生升温补偿。
+        guard zip(latest, latest.dropFirst()).allSatisfy({ $0.celsius < $1.celsius }) else { return 0 }
+
+        let count = Double(temperatures.count)
+        let meanTime = temperatures.reduce(0) { $0 + ($1.uptime - last.uptime) } / count
+        let meanTemperature = temperatures.reduce(0) { $0 + $1.celsius } / count
+        var covariance = 0.0
+        var variance = 0.0
+        for sample in temperatures {
+            let timeOffset = (sample.uptime - last.uptime) - meanTime
+            covariance += timeOffset * (sample.celsius - meanTemperature)
+            variance += timeOffset * timeOffset
+        }
+        let rate = covariance / variance
+        return rate > 0.1 ? rate : 0
+    }
+
+    /// 新样本确认降速后按经过时间限速，全速立即响应。 / Limit descent by elapsed time after fresh samples confirm it, and apply maximum cooling immediately.
+    public mutating func update(target: Double, sampleTime: Date, uptime: TimeInterval, fanRange: ClosedRange<Double>?) -> Double {
         guard target.isFinite else { return previous ?? 0 }
         guard lastSample != sampleTime else { return previous ?? target }
+        let elapsed = max(0, uptime - (lastUptime ?? uptime))
+        // 长时间未收到新样本时，需要重新确认降温。
+        if elapsed > Self.maximumSampleGap { lowerSamples = 0 }
         lastSample = sampleTime
-        if let previous {
-            if let fanRange, target != fanRange.upperBound,
-               abs(previous - target) < min(100, (fanRange.upperBound - fanRange.lowerBound) * 0.01) {
+        lastUptime = uptime
+        var commanded = target
+        if let previous, let fanRange, fanRange.contains(previous), target < fanRange.upperBound {
+            let descending = target < previous
+            let descentConfirmed = descending && lowerSamples == 3
+            // 已开始降速时越过死区收尾，避免停在目标上方。
+            if !descentConfirmed, abs(previous - target) < min(100, (fanRange.upperBound - fanRange.lowerBound) * 0.01) {
                 lowerSamples = 0
                 return previous
             }
-            if target < previous {
-                lowerSamples += 1
+            if descending {
+                lowerSamples = min(3, lowerSamples + 1)
                 if lowerSamples < 3 { return previous }
+                commanded = max(target, previous - 100 * elapsed)
             }
         }
-        lowerSamples = 0
-        previous = target
-        return target
+        if commanded == target { lowerSamples = 0 }
+        previous = commanded
+        return commanded
     }
 }
 

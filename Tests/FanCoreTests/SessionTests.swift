@@ -139,6 +139,85 @@ struct SessionTests {
         #expect(driver.value.fans[0].target == 6_000 && driver.restores.isEmpty)
     }
 
+    @Test func sensorPolicyAnticipatesSustainedHeatingWithoutRequestingEarlyMaximum() throws {
+        let start = Date(), driver = FakeDriver(now: start), client = UUID()
+        var now = start
+        var uptime: TimeInterval = 10
+        let session = try ControlSession(driver: driver, journal: MemoryJournal(), clock: { now }, uptimeClock: { uptime })
+        let policy = FanPolicy(fanID: "F0", mode: .sensor, sensorID: "T0", low: 55, high: 85)
+        driver.value.sensors[0].celsius = 49
+        driver.value.fans[0].minimum = 2_000
+        try session.apply([policy], temperatureSources: ControlTemperatureSource.resolve([policy], in: driver.value),
+                          client: client, uptime: uptime, now: now)
+
+        func tick(_ temperature: Double, after elapsed: TimeInterval = 1) -> Double? {
+            uptime += elapsed
+            now = now.addingTimeInterval(elapsed)
+            driver.value.sensors[0].celsius = temperature
+            driver.value.sensors[0].sampledAt = now
+            driver.value.timestamp = now
+            session.tick(uptime: uptime, now: now)
+            return driver.value.fans[0].target
+        }
+
+        #expect(tick(50) == 2_000)
+        #expect(tick(51)?.rounded() == 2_195)
+        #expect(tick(52, after: 5)?.rounded() == 2_195)
+        #expect(tick(52)?.rounded() == 2_195)
+        #expect(tick(52)?.rounded() == 2_095)
+        let boosted = try #require(tick(77))
+        let curveTarget = try #require(PolicyValidator.target(for: policy, fan: driver.value.fans[0], temperature: 79))
+        let nearMaximum = try #require(tick(79))
+        #expect(boosted < 6_000)
+        #expect(nearMaximum > curveTarget && nearMaximum < 6_000)
+        #expect(tick(85) == 6_000)
+    }
+
+    @Test func sensorPolicyLimitsDescentUsingMonotonicTime() throws {
+        let start = Date(), driver = FakeDriver(now: start), client = UUID()
+        var now = start
+        var uptime: TimeInterval = 10
+        let session = try ControlSession(driver: driver, journal: MemoryJournal(), clock: { now }, uptimeClock: { uptime })
+        let policy = FanPolicy(fanID: "F0", mode: .sensor, sensorID: "T0", low: 40, high: 80)
+        driver.value.sensors[0].celsius = 80
+        try session.apply([policy], temperatureSources: ControlTemperatureSource.resolve([policy], in: driver.value),
+                          client: client, uptime: uptime, now: now)
+
+        func tick(temperature: Double, elapsed: TimeInterval, fresh: Bool = true) {
+            uptime += elapsed
+            if fresh {
+                now = now.addingTimeInterval(1)
+                driver.value.sensors[0].celsius = temperature
+                driver.value.sensors[0].sampledAt = now
+                driver.value.timestamp = now
+            }
+            session.tick(uptime: uptime, now: now)
+        }
+
+        tick(temperature: 40, elapsed: 1)
+        tick(temperature: 40, elapsed: 0.5, fresh: false)
+        tick(temperature: 40, elapsed: 0.5)
+        #expect(driver.value.fans[0].target == 6_000)
+        tick(temperature: 40, elapsed: 1.5)
+        #expect(driver.value.fans[0].target == 5_850)
+        tick(temperature: 40, elapsed: 0.25)
+        #expect(driver.value.fans[0].target == 5_825)
+        tick(temperature: 79.5, elapsed: 0.25)
+        #expect((driver.value.fans[0].target ?? 0) > 5_825)
+        tick(temperature: 79.8, elapsed: 0.25)
+        tick(temperature: 80, elapsed: 0.25)
+        #expect(driver.value.fans[0].target == 6_000)
+
+        tick(temperature: 40, elapsed: 1)
+        tick(temperature: 40, elapsed: 1)
+        tick(temperature: 40, elapsed: 20)
+        #expect(driver.value.fans[0].target == 6_000)
+        tick(temperature: 40, elapsed: 1)
+        #expect(driver.value.fans[0].target == 6_000)
+        tick(temperature: 40, elapsed: 1)
+        #expect(driver.value.fans[0].target == 5_900)
+    }
+
     @Test func serviceRetriesSamplingWithoutGUIAndUserAutomaticCancelsPendingIntent() throws {
         let start = Date(), driver = FakeDriver(now: start), journal = MemoryJournal(), client = UUID()
         var now = start
@@ -687,7 +766,7 @@ struct SessionTests {
         #expect(session.status.owner == client)
         #expect(session.status.recoveryReason == nil)
         #expect(driver.restores.isEmpty)
-        #expect(driver.value.fans[0].target == 5_400)
+        #expect(driver.value.fans[0].target?.rounded() == 5_129)
     }
 
     @Test(arguments: [true, false])
