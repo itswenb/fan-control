@@ -6,9 +6,7 @@ public final class LeaseHeartbeatInbox: @unchecked Sendable {
     private var open = true
     private var sleepHeartbeat: TimeInterval?
     private var fanIntentSequence: UInt64 = 0
-    private var fanReply: HelperReply?
-    private var fanReplyTime: TimeInterval = 0
-    private var fanStatusRequestPending = false
+    private var fanCommand: FanCommandReceipt?
     private var sleepReply: HelperReply?
     private var sleepReplyTime: TimeInterval = 0
 
@@ -33,35 +31,14 @@ public final class LeaseHeartbeatInbox: @unchecked Sendable {
         lock.withLock { open ? sleepHeartbeat : nil }
     }
 
-    /// 仅缓存最近完成的控制周期；Never present an indefinitely stalled worker as healthy.
-    public func publishFanReply(_ reply: HelperReply, at uptime: TimeInterval) {
+    /// 保存此连接最近完成的命令。 / Keep the last completed command for this connection.
+    public func completeFanCommand(_ result: FanCommandReceipt) {
         lock.withLock {
-            guard open, uptime.isFinite, uptime >= 0 else { return }
-            fanReply = reply
-            fanReplyTime = uptime
+            guard open, fanCommand.map({ $0.sequence < result.sequence }) ?? true else { return }
+            fanCommand = result
         }
     }
-
-    public func invalidateFanReply() { lock.withLock { fanReply = nil } }
-
-    /// 状态读取单飞，缓存过期不制造请求队列。 / Coalesce status refreshes without queueing behind blocked hardware.
-    public func beginFanStatusRequest() -> Bool {
-        lock.withLock {
-            guard open, !fanStatusRequestPending else { return false }
-            fanStatusRequestPending = true
-            return true
-        }
-    }
-    public func endFanStatusRequest() { lock.withLock { fanStatusRequestPending = false } }
-    public func fanStatusReply(at uptime: TimeInterval) -> HelperReply? {
-        lock.withLock {
-            guard open, var reply = fanReply, uptime >= fanReplyTime else { return nil }
-            let age = (reply.statusAge ?? 0) + uptime - fanReplyTime
-            reply.statusAge = age
-            if age > 3 { reply.stateUnavailable = true; reply.available = false }
-            return reply
-        }
-    }
+    public var lastFanCommand: FanCommandReceipt? { lock.withLock { open ? fanCommand : nil } }
 
     /// 电源状态只来自已完成的检查；Power status expires if its worker stops progressing.
     public func publishSleepReply(_ reply: HelperReply, at uptime: TimeInterval) {
@@ -79,5 +56,33 @@ public final class LeaseHeartbeatInbox: @unchecked Sendable {
             guard open, uptime.isFinite, uptime >= sleepReplyTime, uptime - sleepReplyTime <= 15 else { return nil }
             return sleepReply
         }
+    }
+}
+
+/// 只读取控制线程已发布的状态。 / Read only state already published by the control worker.
+public final class FanStatusCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var snapshot: (reply: HelperReply, uptime: TimeInterval)?
+
+    public init() {}
+
+    public func publish(_ reply: HelperReply, at uptime: TimeInterval) {
+        lock.withLock { snapshot = (reply, uptime) }
+    }
+
+    public func reply(for client: UUID, at uptime: TimeInterval) -> HelperReply {
+        guard let snapshot = lock.withLock({ snapshot }) else {
+            var unavailable = HelperReply(available: false)
+            unavailable.stateUnavailable = true
+            return unavailable
+        }
+        var reply = snapshot.reply
+        let age = max(0, uptime - snapshot.uptime)
+        reply.statusAge = age
+        reply.ownsSession = reply.status?.owner == client
+        reply.ownsIntent = reply.status?.intentOwner == client
+        if let owner = reply.status?.owner ?? reply.status?.intentOwner, owner != client { reply.available = false }
+        if age > 3 { reply.stateUnavailable = true; reply.available = false }
+        return reply
     }
 }

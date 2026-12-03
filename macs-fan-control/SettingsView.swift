@@ -123,14 +123,14 @@ struct MenuBarView: View {
             Divider()
             HStack {
             Menu(store.activePresetName) {
-                Button(store.text("系统自动", "System automatic")) {
-                    if !store.canControl { showMainWindow() }
+                Button(store.modeName(.automatic)) {
+                    if !store.canControl && !store.helperStatusPending { showMainWindow() }
                     store.restoreAutomatic()
                 }
                 Button(store.text("全速散热", "Full speed")) {
                     guard store.canControl else {
                         showMainWindow()
-                        store.showControlSetup = true
+                        store.presentControlUnavailable()
                         return
                     }
                     Task {

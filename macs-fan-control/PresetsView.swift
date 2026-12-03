@@ -53,12 +53,12 @@ struct PresetsView: View {
                 Button(store.text("完成", "Done")) { dismiss() }.keyboardShortcut(.cancelAction)
             }
             VStack(spacing: 0) {
-                builtInRow(icon: "leaf", title: store.text("系统自动", "System automatic"),
+                builtInRow(icon: "leaf", title: store.modeName(.automatic),
                            subtitle: store.text("交还所有风扇，由系统管理散热。", "Let the system manage all fan speeds.")) { store.restoreAutomatic() }
                 Divider().padding(.leading, 62)
                 builtInRow(icon: "wind", title: store.text("全速散热", "Full speed"),
                            subtitle: store.text("所有可调速风扇使用各自允许的最高转速。", "Run every controllable fan at its maximum supported speed.")) {
-                    if store.canControl { store.showFullSpeed = true } else { store.showControlSetup = true }
+                    if store.canControl { store.showFullSpeed = true } else { store.presentControlUnavailable() }
                 }
             }.dataPanel()
 

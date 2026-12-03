@@ -9,7 +9,7 @@ let package = Package(
         .executable(name: "FanControlHelper", targets: ["FanControlHelper"])
     ],
     dependencies: [
-        .package(url: "https://github.com/Shakshi3104/DeviceHardware.git", from: "3.7.1"),
+        .package(url: "https://github.com/Shakshi3104/DeviceHardware.git", from: "3.10.0"),
         .package(url: "https://github.com/kennss/SiliconScope.git", exact: "4.4.0")
     ],
     targets: [

@@ -121,6 +121,8 @@ private final class MemoryService: ControlServiceConnection {
     let client = UUID()
     var requests: [HelperRequest.Operation] = []
     var reportsIntent = false
+    var managedFanLifecycle = false
+    var fanCommand: FanCommandReceipt?
     var controlSnapshotOverride: HardwareSnapshot?
     var holdRestore = false
     var holdStatus = false
@@ -184,7 +186,10 @@ private final class MemoryService: ControlServiceConnection {
             do {
                 try session.apply(request.policies, temperatureSources: request.temperatureSources,
                                   client: client, uptime: ProcessInfo.processInfo.systemUptime, now: Date())
-            } catch SessionError.readingsNotReady { throw HelperClientError.readingsNotReady }
+            } catch SessionError.readingsNotReady {
+                guard managedFanLifecycle else { throw HelperClientError.readingsNotReady }
+                fanCommand = FanCommandReceipt(sequence: UInt64(expectedIntent), outcome: .deferred)
+            }
             overrideRecoveryReason = nil
             if timeoutsAfterApply > 0 {
                 timeoutsAfterApply -= 1
@@ -205,7 +210,12 @@ private final class MemoryService: ControlServiceConnection {
         if let overrideRecoveryReason { currentStatus.recoveryReason = overrideRecoveryReason }
         var reply = HelperReply(available: true, status: currentStatus)
         reply.ownsSession = session.status.owner == client
-        if reportsIntent {
+        if managedFanLifecycle {
+            reply.fanStatusManaged = true
+            reply.fanSleepManaged = true
+            reply.fanCommand = fanCommand
+        }
+        if reportsIntent || managedFanLifecycle {
             reply.ownsIntent = session.status.intentOwner == client
             reply.controlSnapshot = controlSnapshotOverride ?? session.lastSnapshot
         }
@@ -251,6 +261,118 @@ private final class Fixture {
 
 @MainActor
 struct LifecycleTests {
+    @Test func managedSystemKeepsMonitoringWithoutPollingControl() async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.service.managedFanLifecycle = true
+        f.store.start()
+        try await waitUntil { f.reader.samples > 0 && f.store.helperMessage == f.store.text("控制服务已连接", "Control service connected") }
+        let statusRequests = f.service.requests.filter { $0 == .status }.count
+        let samples = f.reader.samples
+        try await waitUntil { f.reader.samples >= samples + 2 }
+        #expect(f.service.requests.filter { $0 == .status }.count == statusRequests)
+    }
+
+    @Test func managedSleepDoesNotSendRestoreOrReapplyFromTheApp() async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.service.managedFanLifecycle = true
+        f.store.start()
+        try await waitUntil { f.store.helperMessage == f.store.text("控制服务已连接", "Control service connected") }
+        try await f.store.apply([f.policy])
+        f.store.suspend()
+        f.service.session.prepareForSleep()
+        f.service.session.wakeFromSleep()
+        f.service.session.tick(uptime: ProcessInfo.processInfo.systemUptime, now: Date())
+        f.store.resume()
+        try await waitUntil { f.store.snapshot != nil && f.store.helperAvailable }
+        #expect(f.service.applyCount == 1 && !f.service.requests.contains(.restore))
+        #expect(f.service.session.status.policies == [f.policy])
+    }
+
+    @Test func managedStatusGapsLeaveControlRunningButATrueDisconnectDoesNotReplay() async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.service.managedFanLifecycle = true
+        f.store.start()
+        try await waitUntil { f.store.helperMessage == f.store.text("控制服务已连接", "Control service connected") }
+        try await f.store.apply([f.policy])
+        f.service.statusError = .stateUnavailable
+        try await waitUntil { f.store.helperStatusPending }
+        let checks = f.service.requests.filter { $0 == .status }.count
+        try await waitUntil { f.service.requests.filter { $0 == .status }.count >= checks + 2 }
+        let now = Date()
+        f.driver.value.sensors[0].celsius = 80
+        f.driver.value.sensors[0].sampledAt = now
+        f.driver.value.timestamp = now
+        f.service.session.tick(uptime: ProcessInfo.processInfo.systemUptime, now: now)
+        #expect(f.driver.value.fans[0].target == 6_000)
+        #expect(f.service.session.status.owner == f.service.client && f.driver.restores == 0 && f.service.applyCount == 1)
+
+        f.service.statusError = nil
+        f.service.disconnect()
+        try await waitUntil { f.store.helperAvailable && !f.store.recoveryUnconfirmed }
+        #expect(f.service.session.status.owner == nil && f.driver.restores == 1 && f.service.applyCount == 1)
+    }
+
+    @Test(arguments: [false, true])
+    func managedApplyTimeoutUsesTheCommandReceiptWithoutReplaying(applied: Bool) async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.service.managedFanLifecycle = true
+        f.store.start()
+        try await waitUntil { f.store.helperMessage == f.store.text("控制服务已连接", "Control service connected") }
+        f.service.transportError = .fanCommandUnconfirmed(8)
+        f.service.timeoutsBeforeApply = applied ? 0 : 1
+        f.service.timeoutsAfterApply = applied ? 1 : 0
+        await #expect(throws: HelperClientError.self) { try await f.store.apply([f.policy]) }
+        #expect(f.store.recoveryUnconfirmed)
+        f.service.fanCommand = FanCommandReceipt(sequence: 7, outcome: .released)
+        let checks = f.service.requests.filter { $0 == .status }.count
+        try await waitUntil { f.service.requests.filter { $0 == .status }.count > checks }
+        #expect(f.store.recoveryUnconfirmed)
+        f.service.fanCommand = FanCommandReceipt(sequence: 8, outcome: applied ? .applied : .rejected)
+        try await waitUntil { !f.store.recoveryUnconfirmed && f.store.helperAvailable }
+        #expect(f.service.applyCount == 1 && f.service.disconnects == 0)
+        #expect(f.store.displayPolicies == (applied ? [f.policy] : []))
+    }
+
+    @Test func managedDeferredApplyIsAcceptedAndOnlyTheServiceRetriesIt() async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.service.managedFanLifecycle = true
+        f.store.start()
+        try await waitUntil { f.store.helperMessage == f.store.text("控制服务已连接", "Control service connected") }
+        f.driver.interruptedControlReads = 1
+        try await f.store.apply([f.policy])
+        #expect(f.store.hasCustomControl && f.store.displayPolicies.isEmpty)
+        #expect(f.service.session.status.desiredPolicies == [f.policy])
+        f.service.session.tick(uptime: ProcessInfo.processInfo.systemUptime + 2, now: Date())
+        try await waitUntil { f.store.displayPolicies == [f.policy] }
+        #expect(f.service.applyCount == 1 && !f.store.recoveryUnconfirmed)
+    }
+
+    @Test func managedTimeoutKeepsTheNewPresetWhenTheCurvesMatch() async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        let old = FanPreset(name: "日常", model: "test", source: .live, policies: [f.policy])
+        let new = FanPreset(name: "编译", model: "test", source: .live, policies: [f.policy])
+        f.store.presets = [old, new]
+        f.service.managedFanLifecycle = true
+        f.store.start()
+        try await waitUntil { f.store.helperMessage == f.store.text("控制服务已连接", "Control service connected") }
+        try await f.store.apply(old.policies, presetID: old.id)
+        #expect(f.store.activePresetID == old.id)
+
+        f.service.transportError = .fanCommandUnconfirmed(2)
+        f.service.timeoutsAfterApply = 1
+        await #expect(throws: HelperClientError.self) { try await f.store.apply(new.policies, presetID: new.id) }
+        f.service.fanCommand = FanCommandReceipt(sequence: 2, outcome: .applied)
+        try await waitUntil { !f.store.recoveryUnconfirmed && f.store.helperAvailable }
+        #expect(f.store.activePresetID == new.id && f.store.activePresetName == new.name)
+        #expect(f.service.applyCount == 2 && f.service.disconnects == 0)
+    }
+
     @Test func helperInitializationErrorDoesNotAskToReinstall() async throws {
         let f = try Fixture()
         defer { f.close() }
@@ -303,9 +425,17 @@ struct LifecycleTests {
         let f = try Fixture()
         defer { f.close() }
         try await f.store.apply([f.policy])
-        f.service.statusError = .stateUnavailable
+        let activeName = f.store.activePresetName
         f.store.start()
+        try await waitUntil { f.store.helperMessage == f.store.text("控制服务已连接", "Control service connected") }
+        let confirmedMessage = f.store.helperMessage
+        f.service.statusError = .stateUnavailable
         try await waitUntil { !f.store.helperAvailable && f.store.hasCustomControl }
+        #expect(f.store.activePresetName == activeName)
+        #expect(f.store.helperStatusPending && !f.store.canControl)
+        #expect(f.store.helperMessage == confirmedMessage)
+        f.store.presentControlUnavailable()
+        #expect(!f.store.showControlSetup && f.store.alertMessage == f.store.text("正在同步控制服务状态…", "Syncing control service status…"))
 
         f.store.restoreAutomatic()
         try await waitUntil { f.service.requests.contains(.restore) && !f.store.controlPending }

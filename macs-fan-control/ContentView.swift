@@ -212,10 +212,12 @@ private struct FanTable: View {
                 }
                 Spacer(minLength: 16)
                 VStack(alignment: .leading, spacing: 10) {
-                    if !store.helperAvailable {
+                    if store.helperStatusDelayed {
+                        Text(store.helperMessage).font(.callout).foregroundStyle(.secondary)
+                    } else if !store.helperAvailable && !store.helperStatusPending {
                         Text(store.helperMessage).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         Button(store.helperConnectionFailed ? store.text("修复控制服务…", "Repair control service…") : store.text("启用风扇控制…", "Enable fan control…")) { store.showControlSetup = true }
-                    } else if !store.hasCustomControl && store.hardwareOverview?.hasManualFan == true {
+                    } else if store.helperAvailable && !store.hasCustomControl && store.hardwareOverview?.hasManualFan == true {
                         Label(store.text("其他工具正在调速，请先在该工具中恢复自动并退出。", "Another utility is controlling the fans. Restore automatic there and quit it first."), systemImage: "info.circle")
                             .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
@@ -264,7 +266,6 @@ private struct FanControlLabel: View {
         if !fan.controlSupported { return store.text("仅监控", "Monitoring only") }
         if let policy = store.displayPolicies.first(where: { $0.fanID == fan.id }), policy.mode == .sensor { return store.modeName(.sensor) }
         if fan.mode == .fixed { return store.formattedRPM(fan.target) + " RPM" }
-        if fan.mode == .automatic { return store.text("系统自动", "Automatic") }
         return store.modeName(fan.mode)
     }
 
@@ -292,9 +293,9 @@ struct PresetMenu: View {
         .disabled(store.controlPending)
         .popover(isPresented: $isPresented, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 3) {
-                choice(store.text("系统自动", "System automatic")) { store.restoreAutomatic() }
+                choice(store.modeName(.automatic)) { store.restoreAutomatic() }
                 choice(store.text("全速散热", "Full speed")) {
-                    if store.canControl { store.showFullSpeed = true } else { store.showControlSetup = true }
+                    if store.canControl { store.showFullSpeed = true } else { store.presentControlUnavailable() }
                 }
                 if !store.currentPresets.isEmpty { Divider().padding(.vertical, 3) }
                 ForEach(store.currentPresets) { preset in

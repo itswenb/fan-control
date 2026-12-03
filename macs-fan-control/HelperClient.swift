@@ -143,6 +143,7 @@ final class HelperClient: ControlServiceConnection {
         let id = UUID()
         let timeout: TimeInterval = request.operation == .apply ? 30 :
             (request.operation == .sleepHeartbeat ? 15 : 5)
+        let timeoutError = request.fanIntentSequence.map(HelperClientError.fanCommandUnconfirmed) ?? .timeout
         let deadline = RequestDeadline(deadline: ProcessInfo.processInfo.systemUptime + timeout)
         let response: HelperReply = try await withCheckedThrowingContinuation { continuation in
             pending[id] = continuation
@@ -153,7 +154,7 @@ final class HelperClient: ControlServiceConnection {
                 guard self?.pending[id] != nil else { return }
                 guard !deadline.hasTimelyReply else { return }
                 self?.diagnostics?.event("xpc", "request.timeout", "operation=\(request.operation.rawValue) connection=\(connectionID)", error: true)
-                if keepConnection { self?.finish(id, result: .failure(HelperClientError.timeout)) }
+                if keepConnection { self?.finish(id, result: .failure(timeoutError)) }
                 else { self?.lostConnection(id: connectionID, error: HelperClientError.timeout) }
             }
             // XPC 在自己的连接队列同步回调，闭包必须非隔离，否则 @MainActor 推断会在
@@ -170,7 +171,7 @@ final class HelperClient: ControlServiceConnection {
                     guard let self, self.connectionID == connectionID, self.pending[id] != nil else { return }
                     guard timely else {
                         self.diagnostics?.event("xpc", "request.timeout", "operation=\(request.operation.rawValue) connection=\(connectionID)", error: true)
-                        if keepConnection { self.finish(id, result: .failure(HelperClientError.timeout)) }
+                        if keepConnection { self.finish(id, result: .failure(timeoutError)) }
                         else { self.lostConnection(id: connectionID, error: HelperClientError.timeout) }
                         return
                     }
@@ -190,6 +191,7 @@ final class HelperClient: ControlServiceConnection {
         }
         if response.stateUnavailable == true { throw HelperClientError.stateUnavailable }
         if request.operation == .sleepHeartbeat && response.sleepStatus == nil { throw HelperClientError.stateUnavailable }
+        if request.operation == .apply, response.fanCommand?.outcome == .deferred { return response }
         if let error = response.error {
             if request.operation.isSleepOperation { diagnostics?.event("xpc", "remote.error", "operation=\(request.operation.rawValue) message=\(error)", error: true) }
             if request.operation == .apply, response.readingsNotReady == true { throw HelperClientError.readingsNotReady }
@@ -243,6 +245,7 @@ final class HelperClient: ControlServiceConnection {
 
 enum HelperClientError: Error, LocalizedError {
     case timeout, stateUnavailable, disconnected, invalidResponse, protocolMismatch(expected: Int, received: Int)
+    case fanCommandUnconfirmed(UInt64)
     case remote(String), readingsNotReady, confirmedWriteStale, controlSampleExpired
     var isUnconfirmedStatus: Bool {
         switch self {
@@ -258,7 +261,7 @@ enum HelperClientError: Error, LocalizedError {
     }
     var errorDescription: String? {
         switch self {
-        case .timeout: "控制服务响应超时，硬件状态未确认。"
+        case .timeout, .fanCommandUnconfirmed: "控制服务响应超时，硬件状态未确认。"
         case .stateUnavailable: "服务尚无新的确认状态，正在等待控制周期完成。"
         case .disconnected: "控制服务连接中断，等待服务恢复系统控制。"
         case .invalidResponse: "控制服务返回了无法读取的状态。"

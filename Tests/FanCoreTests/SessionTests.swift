@@ -49,6 +49,60 @@ private final class FakeDriver: FanControlDriver {
 }
 
 struct SessionTests {
+    @Test(arguments: [false, true])
+    func sleepReleasesAndWakeOnlyResumesWhileTheSystemStillOwnsTheFans(externalTakeover: Bool) throws {
+        let now = Date(), driver = FakeDriver(now: now), client = UUID(), journal = MemoryJournal()
+        let session = try ControlSession(driver: driver, journal: journal, clock: { now })
+        let policy = FanPolicy(fanID: "F0", mode: .fixed, rpm: 4_000)
+        try session.apply([policy], client: client, uptime: 10, now: now)
+
+        session.prepareForSleep()
+        session.tick(uptime: 11, now: now)
+        #expect(driver.value.fans[0].mode == .automatic && driver.writes == ["F0"])
+        #expect(session.status.intentOwner == client && journal.fans.isEmpty)
+
+        if externalTakeover {
+            driver.value.fans[0].mode = .fixed
+            driver.value.fans[0].target = 5_000
+        } else {
+            driver.value.fans[0].mode = nil
+        }
+        session.wakeFromSleep()
+        session.tick(uptime: 12, now: now)
+        if externalTakeover {
+            #expect(session.status.intentOwner == nil && driver.writes == ["F0"])
+            #expect(driver.value.fans[0].target == 5_000)
+        } else {
+            #expect(session.status.intentOwner == client && driver.writes == ["F0"])
+            driver.value.fans[0].mode = .automatic
+            session.tick(uptime: 14, now: now)
+            #expect(session.status.owner == client && driver.writes == ["F0", "F0"])
+            #expect(driver.value.fans[0].target == 4_000)
+        }
+    }
+
+    @Test func selectingSystemDuringSleepCancelsTheWakeIntent() throws {
+        let now = Date(), driver = FakeDriver(now: now), client = UUID()
+        let session = try ControlSession(driver: driver, journal: MemoryJournal(), clock: { now })
+        try session.apply([FanPolicy(fanID: "F0", mode: .fixed, rpm: 4_000)], client: client, uptime: 10, now: now)
+        session.prepareForSleep()
+        try session.release(client: client)
+        session.wakeFromSleep()
+        session.tick(uptime: 12, now: now)
+        #expect(session.status.owner == nil && session.status.intentOwner == nil)
+        #expect(driver.writes == ["F0"] && driver.value.fans[0].mode == .automatic)
+    }
+
+    @Test func sleepDoesNotOverwriteAFanAlreadyTakenOver() throws {
+        let now = Date(), driver = FakeDriver(now: now), client = UUID()
+        let session = try ControlSession(driver: driver, journal: MemoryJournal(), clock: { now })
+        try session.apply([FanPolicy(fanID: "F0", mode: .fixed, rpm: 4_000)], client: client, uptime: 10, now: now)
+        driver.value.fans[0].target = 5_000
+        session.prepareForSleep()
+        #expect(driver.restores.isEmpty && driver.value.fans[0].target == 5_000)
+        #expect(session.status.intentOwner == nil)
+    }
+
     @Test func migratedEmptyJournalWithAnotherModelStartsWithoutRestoringFans() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }

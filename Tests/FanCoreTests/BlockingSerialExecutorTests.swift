@@ -92,19 +92,18 @@ struct BlockingSerialExecutorTests {
 
     @Test func fanStatusCacheExpiresWhileHardwareIsBlocked() async {
         let started = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
-        let blocked = BlockingProbe(), inbox = LeaseHeartbeatInbox(), client = UUID()
-        var reply = HelperReply(available: true, status: SessionStatus(owner: client, policies: [], pendingRecovery: [], message: nil))
-        reply.ownsSession = true
-        inbox.publishFanReply(reply, at: 10)
+        let blocked = BlockingProbe(), cache = FanStatusCache(), client = UUID()
+        let reply = HelperReply(available: true, status: SessionStatus(owner: client, policies: [], pendingRecovery: [], message: nil))
+        cache.publish(reply, at: 10)
         let operation = Task { await blocked.wait(started: started, release: release) }
         let entered = await withCheckedContinuation { continuation in
             DispatchQueue.global().async { continuation.resume(returning: started.wait(timeout: .now() + 2) == .success) }
         }
         guard entered else { release.signal(); await operation.value; Issue.record("The blocked worker did not start"); return }
-        #expect(inbox.fanStatusReply(at: 12)?.ownsSession == true)
-        #expect(inbox.fanStatusReply(at: 12)?.available == true)
-        #expect(inbox.fanStatusReply(at: 14)?.stateUnavailable == true)
-        #expect(inbox.fanStatusReply(at: 14)?.available == false)
+        #expect(cache.reply(for: client, at: 12).ownsSession)
+        #expect(cache.reply(for: client, at: 12).available)
+        #expect(cache.reply(for: client, at: 14).stateUnavailable == true)
+        #expect(!cache.reply(for: client, at: 14).available)
         release.signal()
         await operation.value
     }

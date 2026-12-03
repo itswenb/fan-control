@@ -21,11 +21,11 @@ public protocol ControlJournal: AnyObject {
 }
 
 public enum RecoveryReason: String, Codable, Sendable {
-    case requested, samplingInterrupted, postWriteStale, disconnected, serviceRestarted, thermalEmergency, controlFailure
+    case requested, samplingInterrupted, postWriteStale, disconnected, serviceRestarted, thermalEmergency, controlFailure, sleeping
 
     public var permitsAutomaticResume: Bool {
         switch self {
-        case .samplingInterrupted, .postWriteStale, .disconnected: true
+        case .samplingInterrupted, .postWriteStale, .disconnected, .sleeping: true
         case .requested, .serviceRestarted, .thermalEmergency, .controlFailure: false
         }
     }
@@ -51,6 +51,12 @@ public struct SessionStatus: Codable, Sendable {
 
 public enum SessionError: Error, LocalizedError {
     case busy, recoveryRequired, externallyControlled, notOwner, readingsNotReady, confirmedWriteStale, controlSampleExpired
+    public var isSamplingDelay: Bool {
+        switch self {
+        case .readingsNotReady, .confirmedWriteStale, .controlSampleExpired: true
+        default: false
+        }
+    }
     public var errorDescription: String? {
         switch self {
         case .busy: "另一个会话正在控制风扇。"
@@ -99,7 +105,9 @@ public final class ControlSession {
     private var removalOwner: UUID?
     private var samplingFallback = false
     private var missingFeedbackCycles = 0
+    private var sleeping = false
     public var preparingRemoval: Bool { removalOwner != nil }
+    public var suspendedForSleep: Bool { sleeping }
     public var status: SessionStatus {
         SessionStatus(owner: owner, policies: policies, pendingRecovery: pending.sorted(), message: message,
                       recoveryBlocked: !pending.isEmpty || journalFailure, recoveryReason: recoveryReason,
@@ -115,6 +123,7 @@ public final class ControlSession {
 
     public func apply(_ requested: [FanPolicy], temperatureSources: [ControlTemperatureSource] = [],
                       client: UUID, uptime: TimeInterval, now: Date, ownerConnected: () -> Bool = { true }) throws {
+        guard !sleeping else { throw SessionError.readingsNotReady }
         guard intent == nil || intent?.client == client else { throw SessionError.busy }
         let started = uptimeClock()
         do {
@@ -135,11 +144,7 @@ public final class ControlSession {
     }
 
     private static func isSamplingDelay(_ error: any Error) -> Bool {
-        guard let error = error as? SessionError else { return false }
-        switch error {
-        case .readingsNotReady, .confirmedWriteStale, .controlSampleExpired: return true
-        default: return false
-        }
+        (error as? SessionError)?.isSamplingDelay == true
     }
 
     private func scheduleResume(at uptime: TimeInterval) {
@@ -181,6 +186,11 @@ public final class ControlSession {
         catch ControlError.samplingInterrupted { throw SessionError.readingsNotReady }
         lastSnapshot = snapshot
         guard ownerConnected() else { throw SessionError.notOwner }
+        for policy in requested where policy.mode != .automatic && !touched.contains(policy.fanID) {
+            if let fan = snapshot.fans.first(where: { $0.id == policy.fanID }), fan.mode == nil {
+                throw SessionError.readingsNotReady
+            }
+        }
         do { try PolicyValidator.validate(requested, in: snapshot, at: max(now, snapshot.timestamp)) }
         catch ControlError.staleSensor {
             // 此处尚未取得会话；取得会话后的样本过期需先确认安全恢复。
@@ -251,6 +261,7 @@ public final class ControlSession {
             if retriesRemaining > 0 { retriesRemaining -= 1; retryRecovery() }
             return
         }
+        guard !sleeping else { return }
         guard owner != nil else {
             resumeIntent(uptime: uptime, now: now, ownerConnected: ownerConnected)
             return
@@ -328,6 +339,29 @@ public final class ControlSession {
         guard pending.isEmpty, !journalFailure else { throw SessionError.recoveryRequired }
     }
 
+    /// 睡眠期间交还风扇，保留当前连接的策略意图。 / Release the fans during sleep while retaining the current connection's intent.
+    public func prepareForSleep() {
+        guard !sleeping else { return }
+        sleeping = true
+        guard owner != nil, pending.isEmpty, !journalFailure else { return }
+        do {
+            try verifyOwnership(in: driver.controlSnapshot(temperatureSources: []))
+        } catch let takeover as ExternalFanTakeover {
+            recoverWithoutTakingOver(takeover.fans)
+            return
+        } catch {
+            // 反馈缺失时仍交还恢复日志记录的风扇，以免休眠期间遗留手动模式。
+        }
+        recover(reason: "系统睡眠，风扇暂时交由系统控制。", cause: .sleeping)
+    }
+
+    /// 唤醒后由正常控制周期重新验证硬件。 / Revalidate the hardware on the normal control cycle after wake.
+    public func wakeFromSleep() {
+        guard sleeping else { return }
+        sleeping = false
+        if intent != nil { nextResume = 0; resumeAttempts = 0 }
+    }
+
     public func disconnected(client: UUID) {
         if intent?.client == client { intent = nil; nextResume = 0; resumeAttempts = 0 }
         // 保留正在处理的故障与恢复预算；Preserve the current recovery cause and retry budget.
@@ -371,7 +405,8 @@ public final class ControlSession {
             ramps[fan.id] = ramp
             // 所有权已在本轮读取中核对；目标未变化时无需再次写入和等待 SMC 锁存。
             if confirmedTargets[fan.id] == commanded { continue }
-            try driver.setTarget(fanID: fan.id, rpm: commanded, beforeWrite: checkBeforeWrite)
+            do { try driver.setTarget(fanID: fan.id, rpm: commanded, beforeWrite: checkBeforeWrite) }
+            catch ControlError.samplingInterrupted { throw ExpiredControlSample(wroteInCycle: wroteInCycle) }
             confirmedTargets[fan.id] = commanded
             if let index = lastSnapshot?.fans.firstIndex(where: { $0.id == fan.id }) {
                 lastSnapshot?.fans[index].mode = .fixed
@@ -500,7 +535,7 @@ public final class ControlSession {
     }
 
     private func recover(reason: String, cause: RecoveryReason = .controlFailure) {
-        if cause != .samplingInterrupted && cause != .postWriteStale { intent = nil }
+        if cause != .samplingInterrupted && cause != .postWriteStale && cause != .sleeping { intent = nil }
         nextResume = 0
         lastSnapshot = nil
         policies = []; temperatureSources = []; ramps = [:]; confirmedTargets = [:]; message = reason

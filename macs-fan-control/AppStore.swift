@@ -179,6 +179,12 @@ final class AppStore {
     var loginEnabled = false
     var loginNeedsApproval = false
     var helperAvailable = false
+    private(set) var helperStatusPending = false {
+        didSet {
+            if !helperStatusPending { helperStatusGapStarted = nil; helperStatusDelayed = false }
+        }
+    }
+    private(set) var helperStatusDelayed = false
     var helperMessage = ""
     private(set) var fanSafetyMessage: String?
     var controlPending = false
@@ -221,6 +227,10 @@ final class AppStore {
     @ObservationIgnored private var controlRevision = 0
     @ObservationIgnored private var helperStatusCheck = 0
     @ObservationIgnored private var helperConnectedThisLaunch = false
+    @ObservationIgnored private var helperStatusGapStarted: TimeInterval?
+    @ObservationIgnored private var managedFanStatus = false
+    @ObservationIgnored private var managedFanSleep = false
+    @ObservationIgnored private var awaitingFanCommand: (sequence: UInt64, configuration: LastControlConfiguration?)?
     @ObservationIgnored private var lastControl: LastControlConfiguration?
     @ObservationIgnored private var startupRestorePending = true {
         didSet { if oldValue != startupRestorePending { restartMonitoring() } }
@@ -278,7 +288,10 @@ final class AppStore {
             if self.helper === self.sleepHelper { self.sleepControl.disconnected() }
             self.controlRevision += 1
             self.helperAvailable = false
+            self.helperStatusPending = false
             self.helperSessionKnown = false
+            self.awaitingFanCommand = nil
+            if self.managedFanStatus { self.startupRestorePending = false }
             self.displayPolicies = []; self.activePresetID = nil; self.activeBuiltIn = "automatic"
             if self.hasCustomControl || self.controlPending { self.recoveryUnconfirmed = true }
             self.refreshHelperRegistration()
@@ -293,6 +306,7 @@ final class AppStore {
     }
     func text(_ chinese: String, _ english: String) -> String { self.english ? english : chinese }
     var canControl: Bool { helperAvailable && snapshot != nil && !isSuspended && connectionError == nil && !controlPending && !recoveryUnconfirmed }
+    private var helperStatusSyncMessage: String { text("正在同步控制服务状态…", "Syncing control service status…") }
     var canRegisterHelper: Bool {
         helper.bundled && helper.signed
     }
@@ -300,13 +314,15 @@ final class AppStore {
     var hasCustomControl: Bool { policies.contains { $0.mode != .automatic } }
     var activePresetName: String {
         if recoveryUnconfirmed { return text("恢复未确认", "Recovery unconfirmed") }
-        if helperRegistered && !helperSessionKnown { return text("控制状态未确认", "Control state unconfirmed") }
+        if helperRegistered && !helperSessionKnown {
+            return helperStatusPending ? text("正在同步…", "Syncing…") : text("控制状态未确认", "Control state unconfirmed")
+        }
         if let activePresetID, let preset = presets.first(where: { $0.id == activePresetID }) { return preset.name }
         if activeBuiltIn == "full" { return text("全速散热", "Full speed") }
         if displayPolicies.contains(where: { $0.mode != .automatic }) { return text("自定义 · 未保存", "Custom · Unsaved") }
         if hardwareOverview?.hasManualFan == true { return text("外部手动控制", "External control") }
         if hardwareOverview == nil || hardwareOverview?.hasUnknownFanMode == true { return text("模式未确认", "Mode unconfirmed") }
-        return text("系统自动", "System automatic")
+        return modeName(.automatic)
     }
     var deviceName: String {
         guard let hardwareOverview else { return text("这台 Mac", "This Mac") }
@@ -349,7 +365,7 @@ final class AppStore {
     }
     func modeName(_ mode: FanMode?) -> String {
         switch mode {
-        case .automatic: text("系统自动", "System automatic")
+        case .automatic: text("系统", "System")
         case .fixed: text("固定转速", "Fixed speed")
         case .sensor: text("温度调速", "Sensor based")
         case nil: text("模式未确认", "Mode unconfirmed")
@@ -414,8 +430,8 @@ final class AppStore {
                 self.updateReadingFreshness()
                 if self.helperRegistered && !self.helperInstalling { await self.refreshHelperSession() }
                 // 后台系统自动状态不轮询；打开窗口/菜单、切换策略或连接失效时再唤醒。
-                guard self.detailedMonitoring || self.menuPresented || self.hasCustomControl || self.recoveryUnconfirmed
-                        || (self.helperRegistered && self.startupRestorePending) || self.helperInstalling else { return }
+                guard (!self.managedFanStatus && (self.detailedMonitoring || self.menuPresented)) || self.hasCustomControl || self.recoveryUnconfirmed
+                        || (self.helperRegistered && (self.startupRestorePending || self.helperStatusPending)) || self.helperInstalling else { return }
                 let interval = self.hasCustomControl || self.recoveryUnconfirmed ? 1 : 2
                 try? await Task.sleep(for: .seconds(interval))
             }
@@ -557,15 +573,16 @@ final class AppStore {
         sleepModeRevision += 1
         sleepControl.stop()
         Task { try? await sleepControl.release() }
-        helperSessionKnown = false
+        helperStatusPending = false
+        if !managedFanSleep { helperSessionKnown = false }
         startupRestorePending = false
         pollingTask?.cancel(); helperPollingTask?.cancel(); generation += 1
-        if hasCustomControl || controlPending || recoveryUnconfirmed {
+        if !managedFanSleep && (hasCustomControl || controlPending || recoveryUnconfirmed) {
             recoveryUnconfirmed = true
             if sleepRestoreTask == nil {
                 sleepRestoreTask = Task { do { try await restoreHardware() } catch { record(error.localizedDescription, error: true) } }
             }
-        } else {
+        } else if !managedFanSleep {
             policies = []; activePresetID = nil; activeBuiltIn = "automatic"
         }
         record(text("系统睡眠，暂停采样。", "System sleeping. Sampling paused."))
@@ -576,6 +593,13 @@ final class AppStore {
         isSuspended = false
         sleepControl.start()
         snapshot = nil
+        if managedFanSleep {
+            helperAvailable = false
+            helperStatusPending = true
+            record(text("系统已唤醒，正在刷新监控。", "System awake. Refreshing monitoring."))
+            retry()
+            return
+        }
         startupRestorePending = true
         startupRestoreAttempts = 0
         lastRestoreSample = nil
@@ -644,29 +668,52 @@ final class AppStore {
         do {
             let reply = try await helper.request(HelperRequest(operation: .apply, policies: newPolicies,
                                                              temperatureSources: temperatureSources))
+            guard controlRevision == expectedRevision, userControlEpoch == expectedUserControlEpoch else { throw HelperClientError.disconnected }
+            if reply.fanCommand?.outcome == .deferred, reply.ownsIntent == true,
+               let status = reply.status, status.desiredPolicies == newPolicies {
+                policies = newPolicies
+                displayPolicies = status.policies
+                helperSessionKnown = true
+                helperAvailable = reply.available && !status.recoveryBlocked
+                recoveryUnconfirmed = status.recoveryBlocked
+                helperMessage = status.message ?? helperStatusSyncMessage
+                lastControl = LastControlConfiguration(model: snapshot.model, policies: newPolicies,
+                                                       presetID: presetID, fullSpeed: builtIn == "full")
+                saveLastControl()
+                return
+            }
             guard reply.status?.recoveryBlocked == false, reply.status?.policies == expected else { throw SessionError.recoveryRequired }
         } catch {
             guard controlRevision == expectedRevision, userControlEpoch == expectedUserControlEpoch else { throw error }
             if let error = error as? HelperClientError, case .readingsNotReady = error { throw error }
-            if let error = error as? HelperClientError, case .timeout = error {
-                if controlRevision == expectedRevision, userControlEpoch == expectedUserControlEpoch {
-                    uncertainApply = LastControlConfiguration(model: snapshot.model, policies: newPolicies,
-                                                              presetID: presetID, fullSpeed: builtIn == "full")
+            if let error = error as? HelperClientError {
+                let requested = LastControlConfiguration(model: snapshot.model, policies: newPolicies,
+                                                         presetID: presetID, fullSpeed: builtIn == "full")
+                switch error {
+                case .fanCommandUnconfirmed(let sequence):
+                    if managedFanStatus { awaitingFanCommand = (sequence, requested) }
+                    else { uncertainApply = requested }
+                case .timeout: uncertainApply = requested
+                default: break
                 }
-                recoveryUnconfirmed = true
-                helperAvailable = false
-                throw error
+                if awaitingFanCommand != nil || uncertainApply != nil {
+                    recoveryUnconfirmed = true
+                    helperAvailable = false
+                    throw error
+                }
             }
             if let error = error as? HelperClientError, error.requiresSamplingRecovery {
-                if controlRevision == expectedRevision && !isRecovery {
+                if !managedFanStatus && controlRevision == expectedRevision && !isRecovery {
                     lastControl = LastControlConfiguration(model: snapshot.model, policies: newPolicies,
                                                            presetID: presetID, fullSpeed: builtIn == "full")
                     saveLastControl()
                     startupRestoreAttempts = 0; lastRestoreSample = nil
                     startupRestorePending = true
                 }
-                staleWriteRetry = true
-                nextStaleWriteRetry = ProcessInfo.processInfo.systemUptime + 1
+                if !managedFanStatus {
+                    staleWriteRetry = true
+                    nextStaleWriteRetry = ProcessInfo.processInfo.systemUptime + 1
+                }
                 recoveryUnconfirmed = true
                 throw error
             }
@@ -717,8 +764,13 @@ final class AppStore {
         try await apply(updated)
     }
 
+    func presentControlUnavailable() {
+        if helperStatusPending { alertMessage = helperStatusSyncMessage }
+        else { showControlSetup = true }
+    }
+
     func applyPreset(_ preset: FanPreset) {
-        guard canControl else { showControlSetup = true; return }
+        guard canControl else { presentControlUnavailable(); return }
         Task {
             do {
                 guard preset.source == .live, preset.model == snapshot?.model else { throw ControlError.wrongDevice }
@@ -739,7 +791,7 @@ final class AppStore {
     }
 
     func restoreAutomatic() {
-        guard helperAvailable || hasCustomControl || recoveryUnconfirmed || controlPending else { showControlSetup = true; return }
+        guard helperAvailable || helperStatusPending || hasCustomControl || recoveryUnconfirmed || controlPending else { presentControlUnavailable(); return }
         if !controlPending && !hasCustomControl && !recoveryUnconfirmed && snapshot?.fans.contains(where: { $0.mode == .fixed }) == true {
             alertMessage = text("请先在其他风扇工具中恢复自动并退出该工具，再使用 Fan Control 调速。", "Restore automatic mode in the other fan utility and quit it before using Fan Control.")
             return
@@ -754,6 +806,7 @@ final class AppStore {
             saveLastControl()
         }
         uncertainApply = nil
+        awaitingFanCommand = nil
         Task {
             defer { pendingAutomaticIntent = false }
             do { try await restoreHardware(rememberSelection: true, interruptPending: true) } catch { alertMessage = error.localizedDescription }
@@ -814,7 +867,7 @@ final class AppStore {
         else if let snapshot, !snapshot.fans.contains(where: { $0.controlSupported }) { helperMessage = text("未检测到可用的调速接口或有效转速范围，目前仅支持监控。", "No compatible fan control interface or valid speed range was detected. Monitoring is available.") }
         else if !helperRegistered { helperMessage = text("启用控制服务后，即可切换预设和调节风扇。", "Enable the control service to switch presets and adjust fan speeds.") }
         else if helperMessage.isEmpty { helperMessage = text("控制服务已安装，正在连接…", "Control service installed. Connecting…") }
-        if !helperRegistered { helperAvailable = false; helperConnectionFailed = false }
+        if !helperRegistered { helperAvailable = false; helperStatusPending = false; helperConnectionFailed = false }
     }
 
     func registerHelper(automatic: Bool = false) {
@@ -873,9 +926,25 @@ final class AppStore {
             let reply = try await helper.request(HelperRequest(operation: .status))
             guard !controlPending, check == helperStatusCheck, revision == controlRevision, expectedGeneration == generation else { return }
             guard let status = reply.status else { throw SessionError.recoveryRequired }
+            managedFanStatus = reply.fanStatusManaged == true
+            managedFanSleep = reply.fanSleepManaged == true
             helperConnectedThisLaunch = true
+            helperStatusPending = false
             helperSessionKnown = true
             helperConnectionFailed = false
+            if let awaiting = awaitingFanCommand {
+                guard let completed = reply.fanCommand, completed.sequence >= awaiting.sequence else { return }
+                awaitingFanCommand = nil
+                recoveryUnconfirmed = status.recoveryBlocked
+                if completed.sequence == awaiting.sequence, let configuration = awaiting.configuration,
+                   completed.outcome == .applied || completed.outcome == .deferred,
+                   (reply.ownsIntent == true && status.desiredPolicies == configuration.policies)
+                    || (reply.ownsSession && status.policies == configuration.policies),
+                   lastControl != configuration {
+                    lastControl = configuration
+                    saveLastControl()
+                }
+            }
             serviceControlSnapshot = reply.controlSnapshot
             if let current = snapshot {
                 let date = Date()
@@ -891,13 +960,18 @@ final class AppStore {
                 staleWriteRetry = false
                 recoveryUnconfirmed = status.recoveryBlocked
                 helperAvailable = reply.available && !status.recoveryBlocked
-                policies = desired
-                displayPolicies = status.policies
+                if policies != desired { policies = desired }
+                if displayPolicies != status.policies { displayPolicies = status.policies }
                 helperMessage = status.message ?? text("控制服务独立维持策略", "The service is maintaining the policy")
                 if fanSafetyMessage != status.message, let message = status.message { record(message) }
                 fanSafetyMessage = status.message
-                if reply.ownsSession { syncActivePreset(); rememberControl() }
-                else if let snapshot {
+                if reply.ownsSession && status.policies == desired {
+                    if let lastControl, lastControl.policies == desired {
+                        activePresetID = lastControl.presetID
+                        activeBuiltIn = lastControl.fullSpeed ? "full" : "custom"
+                    }
+                    syncActivePreset(); rememberControl()
+                } else if let snapshot, lastControl?.policies != desired {
                     lastControl = LastControlConfiguration(model: snapshot.model, policies: desired,
                         presetID: activePresetID, fullSpeed: activeBuiltIn == "full")
                     saveLastControl()
@@ -915,7 +989,7 @@ final class AppStore {
                 } else if status.owner == nil {
                     uncertainApply = nil
                     recoveryUnconfirmed = false
-                    if !pendingAutomaticIntent && (status.recoveryReason == nil || status.recoveryReason?.permitsAutomaticResume == true) {
+                    if !managedFanStatus && !pendingAutomaticIntent && (status.recoveryReason == nil || status.recoveryReason?.permitsAutomaticResume == true) {
                         lastControl = uncertain
                         saveLastControl()
                         startupRestoreAttempts = 0
@@ -945,7 +1019,7 @@ final class AppStore {
                     record(message, error: true)
                 }
                 let wasControlling = hasCustomControl
-                if !pendingAutomaticIntent, wasControlling, !reply.ownsSession, status.owner == nil,
+                if !managedFanStatus, !pendingAutomaticIntent, wasControlling, !reply.ownsSession, status.owner == nil,
                    status.recoveryReason?.permitsAutomaticResume == true {
                     startupRestorePending = true
                     startupRestoreAttempts = 0
@@ -971,14 +1045,19 @@ final class AppStore {
                 activePresetID = nil; activeBuiltIn = "automatic"
             }
         } catch {
-            guard !controlPending, check == helperStatusCheck, expectedGeneration == generation else { return }
+            guard !controlPending, check == helperStatusCheck, revision == controlRevision, expectedGeneration == generation else { return }
             if let clientError = error as? HelperClientError, clientError.isUnconfirmedStatus {
                 helperAvailable = false
-                helperSessionKnown = false
-                helperMessage = text("控制状态暂未确认，正在等待服务响应。", "Control status is not confirmed; waiting for the service.")
+                helperStatusPending = true
+                let uptime = ProcessInfo.processInfo.systemUptime
+                if helperStatusGapStarted == nil { helperStatusGapStarted = uptime }
+                helperStatusDelayed = uptime - (helperStatusGapStarted ?? uptime) >= 6
+                if !helperSessionKnown { helperMessage = helperStatusSyncMessage }
+                else if helperStatusDelayed { helperMessage = text("控制状态暂未更新。", "Control status has not updated.") }
                 return
             }
             helperAvailable = false
+            helperStatusPending = false
             helperSessionKnown = false
             if let clientError = error as? HelperClientError, case .remote(let detail) = clientError {
                 helperConnectedThisLaunch = true
@@ -1009,7 +1088,7 @@ final class AppStore {
               defaults.string(forKey: "automaticHelperRepairAttemptedBuild") != identity else { return }
         if let clientError = error as? HelperClientError {
             switch clientError {
-            case .timeout, .stateUnavailable, .invalidResponse, .remote, .readingsNotReady, .confirmedWriteStale, .controlSampleExpired: return
+            case .timeout, .fanCommandUnconfirmed, .stateUnavailable, .invalidResponse, .remote, .readingsNotReady, .confirmedWriteStale, .controlSampleExpired: return
             case .disconnected, .protocolMismatch: break
             }
         }
@@ -1032,6 +1111,8 @@ final class AppStore {
             record(text("已确认恢复系统自动。", "Restored to automatic mode."))
         } catch {
             switch error as? HelperClientError {
+            case .fanCommandUnconfirmed(let sequence)?:
+                if managedFanStatus { awaitingFanCommand = (sequence, nil) }
             case .timeout?, .remote?: break
             default: helper.disconnect()
             }
@@ -1167,9 +1248,10 @@ final class AppStore {
             record(text("已恢复上次使用的策略。", "Resumed the last selected policy."))
         } catch {
             guard userControlEpoch == retryEpoch, generation == retryGeneration, !isSuspended else { return }
+            if managedFanStatus { return }
             if let clientError = error as? HelperClientError {
                 switch clientError {
-                case .readingsNotReady, .timeout, .stateUnavailable, .disconnected, .confirmedWriteStale, .controlSampleExpired:
+                case .readingsNotReady, .timeout, .fanCommandUnconfirmed, .stateUnavailable, .disconnected, .confirmedWriteStale, .controlSampleExpired:
                     startupRestoreAttempts += 1
                     if staleWriteRetry { nextStaleWriteRetry = ProcessInfo.processInfo.systemUptime + min(30, pow(2, Double(min(startupRestoreAttempts - 1, 5)))) }
                     let safeToWait: Bool = if case .readingsNotReady = clientError { true }
@@ -1207,7 +1289,8 @@ final class AppStore {
         return """
         Fan Control · \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown")
         OS: \(ProcessInfo.processInfo.operatingSystemVersionString)
-        Model: \(snapshot?.model ?? "unknown")
+        Model: \(snapshot == nil ? "unknown" : deviceName)
+        Model identifier: \(snapshot?.model ?? "unknown")
         Source: AppleSMC
         Hardware control: \(helperAvailable ? "available" : "unavailable")
         Helper: \(helperMessage)

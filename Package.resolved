@@ -1,13 +1,13 @@
 {
-  "originHash" : "0ceffba59ab77aa267db9cecde141b515587e2c8bbdc68d4c9af36606b98ebe6",
+  "originHash" : "455e9b75d43df1a48f3fc603cf3ad76b2441b6b2f8dd41ba13c1a8f4c78bcf0a",
   "pins" : [
     {
       "identity" : "devicehardware",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Shakshi3104/DeviceHardware.git",
       "state" : {
-        "revision" : "1a12f5098d387b85e8f9e80a97af242b867b2269",
-        "version" : "3.7.1"
+        "revision" : "f37da29ab170b1a495b6d5909d8d657f22cef167",
+        "version" : "3.10.0"
       }
     },
     {

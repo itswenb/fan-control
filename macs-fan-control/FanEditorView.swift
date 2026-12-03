@@ -29,7 +29,7 @@ struct FanEditorView: View {
     private var editorMessage: String? {
         if let error { return error }
         if !currentFan.controlSupported { return store.text("此风扇目前仅支持监控。", "This fan currently supports monitoring only.") }
-        return store.canControl || store.helperMessage.isEmpty ? nil : store.helperMessage
+        return store.canControl || store.helperStatusPending || store.helperMessage.isEmpty ? nil : store.helperMessage
     }
     private var contentHeight: CGFloat {
         switch mode {
@@ -84,15 +84,16 @@ struct FanEditorView: View {
                 }.disabled(store.configurationError != nil)
                 Spacer()
                 Button(store.text("取消", "Cancel")) { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(store.canControl ? store.text("应用", "Apply") : store.text("启用控制…", "Enable control…")) {
-                    guard store.canControl else { store.showControlSetup = true; return }
+                Button(store.canControl || store.helperStatusPending ? store.text("应用", "Apply") : store.text("启用控制…", "Enable control…")) {
+                    guard store.canControl else { store.presentControlUnavailable(); return }
                     validate {
                         Task {
                             do { try await store.applyFan(policy); dismiss() }
                             catch { self.error = error.localizedDescription }
                         }
                     }
-                }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(store.controlPending || !currentFan.controlSupported)
+                }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                    .disabled(store.controlPending || store.helperStatusPending || !currentFan.controlSupported)
             }
         }
         .padding(24).frame(width: 560)

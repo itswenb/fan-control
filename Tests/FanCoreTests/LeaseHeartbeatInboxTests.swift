@@ -3,22 +3,17 @@ import Testing
 import FanCore
 
 struct LeaseHeartbeatInboxTests {
-    @Test func statusCacheReportsItsAgeAndCoalescesRefreshesWhileHardwareIsBlocked() throws {
-        let inbox = LeaseHeartbeatInbox()
-        inbox.publishFanReply(HelperReply(available: true), at: 10)
-        #expect(inbox.fanStatusReply(at: 12)?.statusAge == 2)
-        #expect(inbox.fanStatusReply(at: 14)?.stateUnavailable == true)
-        #expect(inbox.beginFanStatusRequest())
-        #expect(!inbox.beginFanStatusRequest())
-        inbox.endFanStatusRequest()
-        #expect(inbox.beginFanStatusRequest())
-        var alreadyOld = HelperReply(available: true)
-        alreadyOld.statusAge = 20
-        inbox.publishFanReply(alreadyOld, at: 14)
-        #expect(inbox.fanStatusReply(at: 14)?.stateUnavailable == true)
-        #expect(inbox.fanStatusReply(at: 15)?.statusAge == 21)
-        inbox.close()
-        #expect(inbox.fanStatusReply(at: 15) == nil && !inbox.beginFanStatusRequest())
+    @Test func statusReadsKeepTheOriginalAgeUntilTheWorkerPublishes() {
+        let cache = FanStatusCache(), client = UUID()
+        #expect(cache.reply(for: client, at: 10).stateUnavailable == true)
+        cache.publish(HelperReply(available: true), at: 10)
+        let warm = cache.reply(for: client, at: 12)
+        #expect(warm.statusAge == 2 && warm.available)
+        #expect(cache.reply(for: client, at: 14).stateUnavailable == true)
+        #expect(cache.reply(for: client, at: 15).statusAge == 5)
+        cache.publish(HelperReply(available: true), at: 15)
+        #expect(cache.reply(for: client, at: 15).statusAge == 0)
+        #expect(cache.reply(for: client, at: 15).available)
     }
 
     @Test func newerAutomaticIntentSupersedesOlderDelayedApplyEvenWhenDeliveredOutOfOrder() {
@@ -27,8 +22,12 @@ struct LeaseHeartbeatInboxTests {
         inbox.recordFanIntent(1)
         #expect(!inbox.isCurrentFanIntent(1))
         #expect(inbox.isCurrentFanIntent(2))
+        inbox.completeFanCommand(FanCommandReceipt(sequence: 2, outcome: .released))
+        inbox.completeFanCommand(FanCommandReceipt(sequence: 1, outcome: .applied))
+        #expect(inbox.lastFanCommand == FanCommandReceipt(sequence: 2, outcome: .released))
         inbox.close()
         #expect(!inbox.isCurrentFanIntent(2))
+        #expect(inbox.lastFanCommand == nil)
     }
 
     @Test func sleepHeartbeatArrivalTimeIsMonotonicAndClosesWithConnection() {
@@ -41,18 +40,13 @@ struct LeaseHeartbeatInboxTests {
         #expect(!inbox.isOpen && inbox.latestSleepHeartbeat == nil)
     }
 
-    @Test func fanStatusIsInvalidatedWhenMutatingOrClosingTheConnection() throws {
-        let inbox = LeaseHeartbeatInbox(), owner = UUID()
-        var reply = HelperReply(available: true, status: SessionStatus(owner: owner, policies: [], pendingRecovery: [], message: nil))
-        reply.ownsSession = true
-        inbox.publishFanReply(reply, at: 10)
-        #expect(try #require(inbox.fanStatusReply(at: 12)).status?.owner == owner)
-        inbox.invalidateFanReply()
-        #expect(inbox.fanStatusReply(at: 12) == nil)
-        inbox.publishFanReply(reply, at: 30)
-        inbox.close()
-        inbox.publishFanReply(reply, at: 31)
-        #expect(inbox.fanStatusReply(at: 31) == nil)
+    @Test func onePublishedStatusIsProjectedForEachClient() {
+        let cache = FanStatusCache(), owner = UUID()
+        let reply = HelperReply(available: true, status: SessionStatus(owner: owner, policies: [], pendingRecovery: [], message: nil))
+        cache.publish(reply, at: 10)
+        #expect(cache.reply(for: owner, at: 12).ownsSession)
+        let other = cache.reply(for: UUID(), at: 12)
+        #expect(!other.ownsSession && !other.available && other.status?.owner == owner)
     }
 
     @Test func sleepHeartbeatCacheExpiresAndCannotSurviveConnectionClose() {

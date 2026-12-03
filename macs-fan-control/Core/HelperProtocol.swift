@@ -4,7 +4,7 @@ public enum HelperConstants {
     public static let machService = "com.itswenb.fancontrol.helper"
     public static let appIdentifier = "com.itswenb.fancontrol"
     public static let plistName = machService + ".plist"
-    public static let protocolVersion = 5
+    public static let protocolVersion = 6
     public static let leaseTimeout: TimeInterval = 15
     public static let installedHelperPath = "/Library/PrivilegedHelperTools/" + machService
     public static let daemonPath = "/Library/LaunchDaemons/" + plistName
@@ -56,9 +56,25 @@ public struct HelperReply: Codable, Sendable {
     public var controlSnapshot: HardwareSnapshot?
     public var statusAge: TimeInterval?
     public var stateUnavailable: Bool?
+    public var fanStatusManaged: Bool?
+    public var fanSleepManaged: Bool?
+    public var fanCommand: FanCommandReceipt?
     public var sleepStatus: SleepInhibitionStatus?
     public var sleepDiagnostics: String?
     public init(available: Bool, status: SessionStatus? = nil, error: String? = nil) {
         self.available = available; self.status = status; self.error = error
+    }
+}
+
+public struct FanCommandReceipt: Codable, Equatable, Sendable {
+    public enum Outcome: String, Codable, Sendable { case applied, released, deferred, rejected }
+    public let sequence: UInt64
+    public let outcome: Outcome
+    public let error: String?
+
+    public init(sequence: UInt64, outcome: Outcome, error: String? = nil) {
+        self.sequence = sequence
+        self.outcome = outcome
+        self.error = error
     }
 }
