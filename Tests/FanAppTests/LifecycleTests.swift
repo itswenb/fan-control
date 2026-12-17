@@ -126,6 +126,7 @@ private final class MemoryService: ControlServiceConnection {
     var managedFanLifecycle = false
     var fanCommand: FanCommandReceipt?
     var controlSnapshotOverride: HardwareSnapshot?
+    var controlTemperatureAge: TimeInterval?
     var holdRestore = false
     var holdStatus = false
     var unavailableStatuses = 0
@@ -223,6 +224,14 @@ private final class MemoryService: ControlServiceConnection {
         if reportsIntent || managedFanLifecycle {
             reply.ownsIntent = session.status.intentOwner == client
             reply.controlSnapshot = controlSnapshotOverride ?? session.lastSnapshot
+            if let age = controlTemperatureAge, var reading = reply.controlSnapshot {
+                let now = Date()
+                reading.timestamp = now
+                for index in reading.sensors.indices {
+                    reading.sensors[index].sampledAt = now.addingTimeInterval(-age)
+                }
+                reply.controlSnapshot = reading
+            }
         }
         return reply
     }
@@ -394,7 +403,8 @@ struct LifecycleTests {
         #expect(!f.store.helperStatusPending)
         f.service.holdStatus = false
         f.service.statusContinuation?.resume(); f.service.statusContinuation = nil
-        try await waitUntil(timeout: 0.8) { f.store.helperMessage == f.store.text("控制服务独立维持策略", "The service is maintaining the policy") }
+        try await waitUntil { f.store.helperMessage == f.store.text("控制服务独立维持策略", "The service is maintaining the policy") }
+        #expect(f.service.requests.filter { $0 == .status }.count == 1)
         #expect(f.store.canControl && f.service.applyCount == 1 && f.driver.restores == 0)
     }
 
@@ -437,12 +447,14 @@ struct LifecycleTests {
         f.service.managedFanLifecycle = true
         f.store.settings.menuDisplay = .fan
         f.store.setDetailedMonitoring(false)
-        f.store.snapshot?.fans[0].sampledAt = Date().addingTimeInterval(-2.4)
         f.reader.holdSample = true
         f.store.start()
         try await waitUntil { f.reader.sampleContinuation != nil && f.service.requests.contains(.status) }
+        let now = Date()
+        f.store.snapshot?.fans[0].sampledAt = now.addingTimeInterval(-2.4)
+        f.store.now = now
         #expect(f.store.menuLines == ["2000 RPM"])
-        try await waitUntil(timeout: 1.5) { f.store.menuLines == ["— RPM"] }
+        try await waitUntil { f.store.menuLines == ["— RPM"] }
         #expect(f.service.requests.filter { $0 == .status }.count == 1)
         #expect(f.reader.samples == 1)
     }
@@ -468,11 +480,14 @@ struct LifecycleTests {
         f.service.managedFanLifecycle = true
         try await f.store.apply([f.policy])
         f.store.settings.sensorID = "T0"
-        var shared = f.driver.value
-        shared.sensors[0].sampledAt = Date().addingTimeInterval(expiring ? -2.3 : 0)
-        f.service.controlSnapshotOverride = shared
+        // 以服务实际回复时刻计算读数年龄，避免把并行测试的调度等待算入采样时间。
+        f.service.controlTemperatureAge = expiring ? 2.3 : 0
+        f.service.holdStatus = true
         f.store.start()
-        try await waitUntil { f.reader.fullSamples > 0 && f.store.helperMessage == f.store.text("控制服务独立维持策略", "The service is maintaining the policy") }
+        try await waitUntil { f.reader.fullSamples > 0 && f.service.statusContinuation != nil }
+        f.service.holdStatus = false
+        f.service.statusContinuation?.resume(); f.service.statusContinuation = nil
+        try await waitUntil { f.store.helperMessage == f.store.text("控制服务独立维持策略", "The service is maintaining the policy") }
         f.store.setDetailedMonitoring(false)
         try await waitUntil { !f.reader.selectedSources.isEmpty }
         #expect(f.reader.selectedSources.last?.map(\.id) == (expiring ? ["T0"] : []))
@@ -859,9 +874,11 @@ struct LifecycleTests {
         defer { f.close() }
         try await f.store.apply([f.policy])
         f.store.start()
-        try await waitUntil { f.reader.samples >= 3 }
+        // 分别等待两条独立的轮询完成三轮，包含 CI 上首次启动的排队时间。
+        try await waitUntil(timeout: 10) {
+            f.reader.samples >= 3 && f.service.requests.filter { $0 == .status }.count >= 3
+        }
         #expect(f.service.applyCount == 1)
-        #expect(f.service.requests.filter { $0 == .status }.count >= 3)
         #expect(f.store.policies == [f.policy])
     }
 
