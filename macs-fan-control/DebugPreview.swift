@@ -35,13 +35,14 @@ enum DebugPreview {
                 try await capture(FanEditorView(fan: fan, initialMode: .sensor).environment(store), name: "editor-sensor-dark", size: NSSize(width: 560, height: 468), appearance: .darkAqua, directory: directory)
                 store.settings.language = .chinese
                 try await capture(FanEditorView(fan: fan, initialMode: .sensor).environment(store), name: "editor-sensor-zh", size: NSSize(width: 560, height: 468), appearance: .aqua, directory: directory)
+                try await capture(PresetsView().environment(store), name: "presets-zh", size: NSSize(width: 690, height: 560), appearance: .darkAqua, directory: directory)
                 store.settings.language = .english
-                try await capture(PresetsView().environment(store), name: "presets", size: NSSize(width: 690, height: 470), appearance: .aqua, directory: directory)
+                try await capture(PresetsView().environment(store), name: "presets", size: NSSize(width: 690, height: 560), appearance: .aqua, directory: directory)
                 try await capture(SettingsView().environment(store), name: "settings", size: NSSize(width: 510, height: 660), appearance: .aqua, directory: directory)
                 store.snapshot = try await reader.sample(); store.now = Date()
-                try await capture(MenuBarView().environment(store), name: "menu", size: NSSize(width: 340, height: 480), appearance: .aqua, directory: directory)
+                try await capture(MenuBarView().environment(store), name: "menu", size: NSSize(width: 360, height: 480), appearance: .aqua, directory: directory)
                 store.settings.language = .chinese
-                try await capture(MenuBarView().environment(store), name: "menu-zh", size: NSSize(width: 340, height: 480), appearance: .darkAqua, directory: directory)
+                try await capture(MenuBarView().environment(store), name: "menu-zh", size: NSSize(width: 360, height: 480), appearance: .darkAqua, directory: directory)
                 store.settings.language = .english
                 let legacyIcon = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"menuDisplay":"icon","sensorID":"Tp01"}"#.utf8))
                 guard legacyIcon.menuDisplay == .none, legacyIcon.showMenuIcon, legacyIcon.sensorID == "Tp01" else { throw ControlError.invalidConfiguration }

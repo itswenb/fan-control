@@ -214,6 +214,9 @@ private struct FanTable: View {
                 VStack(alignment: .leading, spacing: 10) {
                     if store.helperStatusDelayed {
                         Text(store.helperMessage).font(.callout).foregroundStyle(.secondary)
+                    } else if let message = store.fanSafetyMessage {
+                        Label(message, systemImage: "exclamationmark.triangle")
+                            .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                     } else if !store.helperAvailable && !store.helperStatusPending {
                         Text(store.helperMessage).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         Button(store.helperConnectionFailed ? store.text("修复控制服务…", "Repair control service…") : store.text("启用风扇控制…", "Enable fan control…")) { store.showControlSetup = true }
@@ -293,7 +296,10 @@ struct PresetMenu: View {
         .disabled(store.controlPending)
         .popover(isPresented: $isPresented, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 3) {
-                choice(store.modeName(.automatic)) { store.restoreAutomatic() }
+                choice(store.dailyPresetName) { store.restoreAutomatic() }
+                ForEach(store.loadPresets) { preset in
+                    choice(preset.name) { store.applyPreset(preset) }
+                }
                 choice(store.text("全速散热", "Full speed")) {
                     if store.canControl { store.showFullSpeed = true } else { store.presentControlUnavailable() }
                 }
@@ -303,7 +309,7 @@ struct PresetMenu: View {
                 }
             }
             .padding(8)
-            .frame(minWidth: 180)
+            .frame(minWidth: 204)
         }
     }
 

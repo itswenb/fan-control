@@ -215,10 +215,10 @@ struct SessionTests {
         }
 
         #expect(tick(50) == 2_000)
-        #expect(tick(51)?.rounded() == 2_195)
-        #expect(tick(52, after: 5)?.rounded() == 2_195)
-        #expect(tick(52)?.rounded() == 2_195)
-        #expect(tick(52)?.rounded() == 2_095)
+        #expect(tick(51) == 2_000)
+        #expect(tick(52, after: 5) == 2_000)
+        #expect(tick(53) == 2_000)
+        #expect(tick(54) == 2_000)
         let boosted = try #require(tick(77))
         let curveTarget = try #require(PolicyValidator.target(for: policy, fan: driver.value.fans[0], temperature: 79))
         let nearMaximum = try #require(tick(79))
@@ -253,11 +253,11 @@ struct SessionTests {
         tick(temperature: 40, elapsed: 0.5)
         #expect(driver.value.fans[0].target == 6_000)
         tick(temperature: 40, elapsed: 1.5)
-        #expect(driver.value.fans[0].target == 5_850)
+        #expect(driver.value.fans[0].target == 5_700)
         tick(temperature: 40, elapsed: 0.25)
-        #expect(driver.value.fans[0].target == 5_825)
+        #expect(driver.value.fans[0].target == 5_650)
         tick(temperature: 79.5, elapsed: 0.25)
-        #expect((driver.value.fans[0].target ?? 0) > 5_825)
+        #expect((driver.value.fans[0].target ?? 0) > 5_700)
         tick(temperature: 79.8, elapsed: 0.25)
         tick(temperature: 80, elapsed: 0.25)
         #expect(driver.value.fans[0].target == 6_000)
@@ -269,7 +269,7 @@ struct SessionTests {
         tick(temperature: 40, elapsed: 1)
         #expect(driver.value.fans[0].target == 6_000)
         tick(temperature: 40, elapsed: 1)
-        #expect(driver.value.fans[0].target == 5_900)
+        #expect(driver.value.fans[0].target == 5_800)
     }
 
     @Test func serviceRetriesSamplingWithoutGUIAndUserAutomaticCancelsPendingIntent() throws {
@@ -596,6 +596,91 @@ struct SessionTests {
         #expect(result.1 == ["F0"])
         #expect(result.2 == ["F0", "F1"] && result.3)
         #expect(result.4)
+    }
+
+    @Test(arguments: [false, true])
+    func slowConfirmedWriteRechecksBothFansAndRecalculatesFromFreshHeat(takeover: Bool) throws {
+        let start = Date(), driver = FakeDriver(now: start), journal = MemoryJournal(), client = UUID()
+        var now = start
+        let session = try ControlSession(driver: driver, journal: journal, clock: { now })
+        let policies = ["F0", "F1"].map { FanPolicy(fanID: $0, mode: .sensor, sensorID: "T0", low: 55, high: 85) }
+        let sources = try ControlTemperatureSource.resolve(policies, in: driver.value)
+        try session.apply(policies, temperatureSources: sources, client: client, uptime: 10, now: now)
+        driver.writes = []
+        let tickStart = start.addingTimeInterval(1)
+        now = tickStart
+        driver.value.sensors[0].sampledAt = now
+        driver.value.sensors[0].celsius = 70
+        driver.onWrite = { id in
+            if id == "F0", now == tickStart { now = tickStart.addingTimeInterval(3.2) }
+        }
+        driver.onSnapshot = { [unowned driver] requested in
+            guard now != tickStart, !requested.isEmpty else { return }
+            driver.value.timestamp = now
+            driver.value.sensors[0].celsius = 90
+            driver.value.sensors[0].sampledAt = now
+            for index in driver.value.fans.indices { driver.value.fans[index].controlSampledAt = now }
+            if takeover { driver.value.fans[1].target = 4_500 }
+        }
+        session.tick(uptime: 11, now: tickStart)
+        if takeover {
+            #expect(driver.writes == ["F0"] && driver.restores == ["F0"])
+            #expect(driver.value.fans[1].target == 4_500 && session.status.intentOwner == nil)
+        } else {
+            #expect(driver.restores.isEmpty && journal.fans == ["F0", "F1"])
+            #expect(session.status.owner == client && session.status.policies == policies)
+            #expect(driver.writes == ["F0", "F0", "F1"])
+            #expect(driver.value.fans.allSatisfy { $0.target == 6_000 })
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func slowWriteRefreshStopsAfterOneAttemptAndHonorsCancellation(cancel: Bool) throws {
+        let start = Date(), driver = FakeDriver(now: start), journal = MemoryJournal(), client = UUID()
+        var now = start
+        var connected = true
+        let session = try ControlSession(driver: driver, journal: journal, clock: { now })
+        let policies = ["F0", "F1"].map { FanPolicy(fanID: $0, mode: .sensor, sensorID: "T0", low: 55, high: 85) }
+        let sources = try ControlTemperatureSource.resolve(policies, in: driver.value)
+        try session.apply(policies, temperatureSources: sources, client: client, uptime: 10, now: now)
+        driver.writes = []
+        driver.requestedSources = []
+        driver.onSnapshot = { [unowned driver] _ in
+            let index = driver.requestedSources.count
+            if index > 2 { throw ControlError.invalidConfiguration }
+            if index == 2 && cancel { connected = false }
+            driver.value.sensors[0].sampledAt = now
+            driver.value.sensors[0].celsius = index == 1 ? 65 : 75
+            driver.value.timestamp = now
+            for index in driver.value.fans.indices { driver.value.fans[index].controlSampledAt = now }
+        }
+        driver.onWrite = { _ in now = now.addingTimeInterval(4) }
+        now = start.addingTimeInterval(1)
+        session.tick(uptime: 11, now: now, ownerConnected: { connected })
+        #expect(driver.requestedSources == [sources, sources])
+        #expect(driver.writes == (cancel ? ["F0"] : ["F0", "F0"]))
+        #expect(Set(driver.restores) == ["F0", "F1"] && journal.fans.isEmpty)
+        #expect(session.status.owner == nil)
+        #expect(session.status.recoveryReason == (cancel ? .disconnected : .postWriteStale))
+        #expect(session.status.intentOwner == (cancel ? nil : client))
+    }
+
+    @Test func interruptedTemperatureReadCannotReviveCancelledIntent() throws {
+        let now = Date(), driver = FakeDriver(now: now), client = UUID()
+        let session = try ControlSession(driver: driver, journal: MemoryJournal())
+        let rule = FanPolicy(fanID: "F0", mode: .sensor, sensorID: "T0", low: 55, high: 85)
+        let sources = try ControlTemperatureSource.resolve([rule], in: driver.value)
+        try session.apply([rule], temperatureSources: sources, client: client, uptime: 10, now: now)
+        var current = true
+        driver.onSnapshot = { keys in
+            if !keys.isEmpty {
+                current = false
+                throw ControlError.temperatureReadInterrupted
+            }
+        }
+        session.tick(uptime: 11, now: now, ownerConnected: { current })
+        #expect(session.status.intentOwner == nil && session.status.owner == nil)
+        #expect(driver.restores == ["F0"] && driver.writes == ["F0"])
     }
 
     @Test(arguments: [7.3, 25.54])

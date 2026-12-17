@@ -61,16 +61,37 @@ struct PolicyTests {
         #expect(throws: ControlError.invalidThresholds) { try PolicyValidator.validate([invalid], in: hardware, at: now) }
     }
 
+    @Test func heatingLeadStaysSmallForSteadyRisesAndCompilerBursts() throws {
+        let fan = snapshot().fans[0]
+        let policy = FanPolicy(fanID: "F0", mode: .sensor, sensorID: "T0", low: 40, high: 80)
+        func target(_ temperatures: [Double]) throws -> Double {
+            var ramp = RampState()
+            var value = 0.0
+            for (index, temperature) in temperatures.enumerated() {
+                let time = Double(index)
+                let sensor = SensorReading(id: "T0", name: "CPU", group: .cpu, celsius: temperature,
+                                           sampledAt: now.addingTimeInterval(time))
+                let requested = ramp.requestedTarget(for: policy, fan: fan, sensor: sensor, uptime: time)
+                value = try #require(requested)
+            }
+            return value.rounded()
+        }
+        // 缓升 1°C/s 预判两秒，快速升温最多补偿 3°C。三条轨迹都落在 60°C 的曲线点。
+        #expect(try target([56, 57, 58]) == 2_897)
+        #expect(try target([49, 53, 57]) == 2_897)
+        #expect(try target([49, 60, 60]) == 2_897)
+    }
+
     @Test func rampFinishesDescentInsideDeadbandAndAcceleratesImmediately() {
         var ramp = RampState()
         func update(_ target: Double, at elapsed: TimeInterval) -> Double {
             ramp.update(target: target, sampleTime: now.addingTimeInterval(elapsed), uptime: elapsed, fanRange: 1_200...6_000)
         }
         #expect(update(4_000, at: 0) == 4_000)
-        #expect(update(3_850, at: 1) == 4_000)
-        #expect(update(3_850, at: 2) == 4_000)
-        #expect(update(3_850, at: 3.25) == 3_875)
-        #expect(update(3_850, at: 3.5) == 3_850)
+        #expect(update(3_725, at: 1) == 4_000)
+        #expect(update(3_725, at: 2) == 4_000)
+        #expect(update(3_725, at: 3.25) == 3_750)
+        #expect(update(3_725, at: 3.5) == 3_725)
         #expect(update(5_980, at: 4) == 5_980)
         #expect(update(6_000, at: 5) == 6_000)
     }

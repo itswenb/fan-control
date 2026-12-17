@@ -101,6 +101,7 @@ struct DiagnosticEvent: Identifiable {
 struct HardwareOverview: Equatable {
     let model: String
     let chip: String
+    let source: DataSource
     let hasFans: Bool
     let fanCountKnown: Bool
     let canControlFans: Bool
@@ -135,7 +136,7 @@ final class AppStore {
     var snapshot: HardwareSnapshot? {
         didSet {
             let overview = snapshot.map {
-                HardwareOverview(model: $0.model, chip: $0.chip, hasFans: !$0.fans.isEmpty,
+                HardwareOverview(model: $0.model, chip: $0.chip, source: $0.source, hasFans: !$0.fans.isEmpty,
                                  fanCountKnown: $0.fanCountKnown, canControlFans: $0.fans.contains { $0.controlSupported },
                                  hasManualFan: $0.fans.contains { $0.mode == .fixed },
                                  hasUnknownFanMode: $0.fans.contains { $0.mode == nil })
@@ -148,6 +149,7 @@ final class AppStore {
             if sensorCatalog != catalog { sensorCatalog = catalog }
             let fans = (snapshot?.fans ?? []).map(FanDescriptor.init)
             if fanCatalog != fans { fanCatalog = fans }
+            scheduleReadingExpiry()
         }
     }
     private(set) var hardwareOverview: HardwareOverview?
@@ -207,15 +209,20 @@ final class AppStore {
         didSet {
             if let data = try? JSONEncoder().encode(settings) { defaults.set(data, forKey: "settings") }
             if oldValue.language != settings.language { refreshHelperRegistration() }
-            if oldValue.menuDisplay != settings.menuDisplay || oldValue.sensorID != settings.sensorID {
+            if oldValue.menuDisplay != settings.menuDisplay || oldValue.sensorID != settings.sensorID
+                || oldValue.animateMenuIcon != settings.animateMenuIcon {
                 restartMonitoring()
+                if hasCustomControl { restartHelperPolling() }
             }
         }
     }
 
     @ObservationIgnored private let reader: any HardwareSampling
     @ObservationIgnored private var pollingTask: Task<Void, Never>?
+    @ObservationIgnored private var readingExpiryTask: Task<Void, Never>?
     @ObservationIgnored private var helperPollingTask: Task<Void, Never>?
+    @ObservationIgnored private var pollingStatusGeneration: Int?
+    @ObservationIgnored private var nextStatusUptime: TimeInterval?
     @ObservationIgnored private var started = false
     @ObservationIgnored private var clamshellActivity: NSObjectProtocol?
     @ObservationIgnored private var sleepRestoreTask: Task<Void, Never>?
@@ -233,7 +240,10 @@ final class AppStore {
     @ObservationIgnored private var awaitingFanCommand: (sequence: UInt64, configuration: LastControlConfiguration?)?
     @ObservationIgnored private var lastControl: LastControlConfiguration?
     @ObservationIgnored private var startupRestorePending = true {
-        didSet { if oldValue != startupRestorePending { restartMonitoring() } }
+        didSet {
+            // 没有上次自定义策略时，首次状态确认不改变采样需求。
+            if oldValue != startupRestorePending, hasSavedFanControl, !recoveryUnconfirmed { restartMonitoring() }
+        }
     }
     @ObservationIgnored private var startupRestoreAttempts = 0
     @ObservationIgnored private var lastRestoreSample: Date?
@@ -311,18 +321,52 @@ final class AppStore {
         helper.bundled && helper.signed
     }
     var currentPresets: [FanPreset] { presets.filter { $0.source == .live && $0.model == hardwareOverview?.model } }
+    var dailyPresetName: String { text("系统（日常使用）", "System (Daily Usage)") }
+
+    // 内置曲线只参与选择与恢复，不写入用户的预设文件。切换语言、重启后沿用同一选择。
+    private static let mediumLoadID = UUID(uuidString: "2DEB7B00-5079-4B6B-8E4D-ADBA5B7D5568")!
+    private static let highLoadID = UUID(uuidString: "CB389F7E-B81F-4028-9DF5-16F424826DB3")!
+    var loadPresets: [FanPreset] {
+        guard let hardwareOverview, hardwareOverview.source == .live, hardwareOverview.fanCountKnown,
+              sensorCatalog.contains(where: { $0.id == SensorCatalog.cpuAverageKey && $0.group == .cpu }),
+              sensorCatalog.contains(where: { $0.group == .cpu && SensorCatalog.averageRank(key: $0.id) == nil })
+        else { return [] }
+        let fans = fanCatalog.filter(\.controlSupported)
+        guard !fans.isEmpty else { return [] }
+        func curve(_ id: UUID, _ name: String, low: Double, high: Double) -> FanPreset {
+            let policies = fans.map {
+                FanPolicy(fanID: $0.id, mode: .sensor, sensorID: SensorCatalog.cpuAverageKey, low: low, high: high)
+            }
+            return FanPreset(id: id, name: name, model: hardwareOverview.model, source: .live, policies: policies)
+        }
+        return [
+            curve(Self.mediumLoadID, text("中负载", "Medium Load"), low: 60, high: 90),
+            curve(Self.highLoadID, text("高负载", "High Load"), low: 55, high: 85)
+        ]
+    }
+
+    func loadPresetSummary(_ preset: FanPreset) -> String {
+        guard let rule = preset.policies.first, let low = rule.low, let high = rule.high else { return "" }
+        let range = String(format: "%.0f–%.0f%@", settings.unit.display(low), settings.unit.display(high), settings.unit.symbol)
+        let task = preset.id == Self.mediumLoadID ? text("多任务、间歇编译", "Multitasking and short builds")
+                                                : text("持续编译、CPU 密集计算", "Long builds and CPU-intensive work")
+        return task + text(" · CPU 平均温度 ", " · CPU average ") + range
+    }
+
+    private var selectablePresets: [FanPreset] { currentPresets + loadPresets }
     var hasCustomControl: Bool { policies.contains { $0.mode != .automatic } }
     var activePresetName: String {
         if recoveryUnconfirmed { return text("恢复未确认", "Recovery unconfirmed") }
         if helperRegistered && !helperSessionKnown {
             return helperStatusPending ? text("正在同步…", "Syncing…") : text("控制状态未确认", "Control state unconfirmed")
         }
-        if let activePresetID, let preset = presets.first(where: { $0.id == activePresetID }) { return preset.name }
+        if hasCustomControl && displayPolicies.isEmpty { return text("等待新读数", "Waiting for readings") }
+        if let activePresetID, let preset = selectablePresets.first(where: { $0.id == activePresetID }) { return preset.name }
         if activeBuiltIn == "full" { return text("全速散热", "Full speed") }
         if displayPolicies.contains(where: { $0.mode != .automatic }) { return text("自定义 · 未保存", "Custom · Unsaved") }
         if hardwareOverview?.hasManualFan == true { return text("外部手动控制", "External control") }
         if hardwareOverview == nil || hardwareOverview?.hasUnknownFanMode == true { return text("模式未确认", "Mode unconfirmed") }
-        return modeName(.automatic)
+        return dailyPresetName
     }
     var deviceName: String {
         guard let hardwareOverview else { return text("这台 Mac", "This Mac") }
@@ -415,25 +459,40 @@ final class AppStore {
         refreshHelperRegistration()
         helperPollingTask?.cancel()
         generation += 1
+        scheduleReadingExpiry()
         restartMonitoring(resetReader: resetReader)
         restartHelperPolling()
     }
 
     private func restartHelperPolling() {
         guard started, !isSuspended, sleepRestoreTask == nil else { return }
+        // 展开菜单等界面变化可以等待本轮结果。再次查询会被 XPC 拒绝，还会使原回复失效。
+        guard pollingStatusGeneration != generation else { return }
         helperPollingTask?.cancel()
+        nextStatusUptime = nil
         let expectedGeneration = generation
         // 状态与新温度不能等候慢速 RPM 监控；风扇服务独立维持控制。
         helperPollingTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self, !self.isSuspended, self.generation == expectedGeneration else { return }
-                self.updateReadingFreshness()
-                if self.helperRegistered && !self.helperInstalling { await self.refreshHelperSession() }
+                let started = ProcessInfo.processInfo.systemUptime
+                let hadGap = self.helperStatusGapStarted != nil
+                self.nextStatusUptime = nil
+                if self.helperRegistered && !self.helperInstalling {
+                    self.pollingStatusGeneration = expectedGeneration
+                    await self.refreshHelperSession()
+                    guard !Task.isCancelled, self.generation == expectedGeneration else { return }
+                    self.pollingStatusGeneration = nil
+                }
                 // 后台系统自动状态不轮询；打开窗口/菜单、切换策略或连接失效时再唤醒。
                 guard (!self.managedFanStatus && (self.detailedMonitoring || self.menuPresented)) || self.hasCustomControl || self.recoveryUnconfirmed
                         || (self.helperRegistered && (self.startupRestorePending || self.helperStatusPending)) || self.helperInstalling else { return }
-                let interval = self.hasCustomControl || self.recoveryUnconfirmed ? 1 : 2
-                try? await Task.sleep(for: .seconds(interval))
+                // 仅在状态缺口刚出现时快速复查一次，持续阻塞仍按常规节奏轮询。
+                let firstGap = !hadGap && self.helperStatusGapStarted != nil
+                let uptime = ProcessInfo.processInfo.systemUptime
+                let delay = firstGap ? 0.25 : self.statusCadence.delay(after: uptime - started)
+                self.nextStatusUptime = uptime + delay
+                try? await Task.sleep(for: .seconds(delay))
             }
         }
     }
@@ -455,12 +514,26 @@ final class AppStore {
     }
 
     private var needsMonitoring: Bool {
-        detailedMonitoring || menuPresented || settings.menuDisplay != .none || needsResumeReadings || started
+        detailedMonitoring || menuPresented || settings.menuDisplay != .none || settings.animateMenuIcon || needsResumeReadings
     }
 
-    private var needsResumeReadings: Bool {
-        recoveryUnconfirmed || (startupRestorePending && lastControl?.policies.contains { $0.mode != .automatic } == true)
+    private var needsMenuTemperature: Bool {
+        menuPresented || settings.menuDisplay == .temperature || settings.menuDisplay == .both
     }
+
+    private var statusCadence: FanSamplingCadence {
+        if recoveryUnconfirmed || helperStatusPending { return .control }
+        guard hasCustomControl else { return .monitoring }
+        guard managedFanStatus, helperAvailable, !displayPolicies.isEmpty, fanSafetyMessage == nil else { return .control }
+        // 后台仅在菜单栏能复用服务温度时跟随显示周期。转速和动画由本地监控独立更新。
+        if detailedMonitoring || menuPresented { return .monitoring }
+        if needsMenuTemperature, let id = selectedSensor?.id,
+           policies.contains(where: { $0.mode == .sensor && $0.sensorID == id }) { return .monitoring }
+        return .background
+    }
+
+    private var hasSavedFanControl: Bool { lastControl?.policies.contains { $0.mode != .automatic } == true }
+    private var needsResumeReadings: Bool { recoveryUnconfirmed || (startupRestorePending && hasSavedFanControl) }
 
     private func restartMonitoring(resetReader: Bool = false) {
         guard started, !isSuspended, sleepRestoreTask == nil else { return }
@@ -474,6 +547,7 @@ final class AppStore {
             while !Task.isCancelled {
                 guard let self, !self.isSuspended, self.generation == expectedGeneration,
                       self.monitoringGeneration == expectedMonitoring else { return }
+                let started = ProcessInfo.processInfo.systemUptime
                 let full = self.detailedMonitoring || self.snapshot == nil || self.needsResumeReadings
                 do {
                     var value: HardwareSnapshot
@@ -481,16 +555,12 @@ final class AppStore {
                         value = try await self.reader.sample()
                         value = self.mergeServiceReadings(value, at: Date())
                     } else {
-                        let needsTemperature = self.menuPresented || self.settings.menuDisplay == .temperature || self.settings.menuDisplay == .both
                         let sensor = self.selectedSensor ?? self.snapshot?.sensors.first(where: { self.settings.sensorID.isEmpty ? $0.group == .cpu : $0.id == self.settings.sensorID })
                         let sources: [ControlTemperatureSource]
-                        if needsTemperature, let snapshot = self.snapshot, let sensor {
+                        if self.needsMenuTemperature, let snapshot = self.snapshot, let sensor {
                             sources = (try? ControlTemperatureSource.resolve([FanPolicy(fanID: "", mode: .sensor, sensorID: sensor.id)], in: snapshot)) ?? []
                         } else { sources = [] }
-                        let shared = self.serviceControlSnapshot?.model == self.snapshot?.model
-                            && self.serviceControlSnapshot?.source == self.snapshot?.source
-                            ? (self.serviceControlSnapshot?.sensors.filter { $0.isFresh(at: Date()) } ?? []) : []
-                        let extraSources = sources.filter { source in !shared.contains { $0.id == source.id } }
+                        let extraSources = sources.filter { !self.canReuseTemperature($0.id) }
                         value = try await self.hasCustomControl ? self.reader.sampleTelemetry(temperatureSources: extraSources)
                             : self.reader.sample(temperatureSources: extraSources)
                         value = self.mergeMonitoringReadings(value)
@@ -509,16 +579,38 @@ final class AppStore {
                     self.isLoading = false
                 }
                 guard self.needsMonitoring else { return }
-                try? await Task.sleep(for: .seconds(self.connectionError == nil ? 2 : 5))
+                let elapsed = ProcessInfo.processInfo.systemUptime - started
+                try? await Task.sleep(for: .seconds(self.connectionError == nil ? FanSamplingCadence.monitoring.delay(after: elapsed) : 5))
             }
         }
     }
 
-    private func updateReadingFreshness() {
-        guard let snapshot else { return }
+    /// 服务读数应能维持到下次查询，并给响应留出时间。 / Reuse service readings only if they cover the next query and its response.
+    private func canReuseTemperature(_ id: String) -> Bool {
+        guard !helperStatusPending, let shared = serviceControlSnapshot,
+              shared.model == snapshot?.model, shared.source == snapshot?.source,
+              let sensor = shared.sensors.first(where: { $0.id == id }) else { return false }
+        let date = Date()
+        let wait = nextStatusUptime.map { max(0, $0 - ProcessInfo.processInfo.systemUptime) } ?? statusCadence.rawValue
+        return sensor.isFresh(at: date) && sensor.isFresh(at: date.addingTimeInterval(wait + 0.2))
+    }
+
+    /// 到期只更新界面时间，不查询服务或读取硬件。 / Expire displayed readings without querying the service or hardware.
+    private func scheduleReadingExpiry() {
+        readingExpiryTask?.cancel()
+        guard started, !isSuspended, let snapshot else { return }
         let date = Date()
         if snapshot.fans.contains(where: { $0.isFresh(at: now) != $0.isFresh(at: date) })
             || snapshot.sensors.contains(where: { $0.isFresh(at: now) != $0.isFresh(at: date) }) { now = date }
+        let fanDates = snapshot.fans.compactMap { $0.isFresh(at: date) ? $0.sampledAt : nil }
+        let sensorDates = snapshot.sensors.compactMap { $0.isFresh(at: date) ? $0.sampledAt : nil }
+        guard let oldest = (fanDates + sensorDates).min() else { return }
+        let remaining = HardwareSnapshot.readingLifetime - date.timeIntervalSince(oldest)
+        readingExpiryTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(remaining + 0.01)) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.scheduleReadingExpiry()
+        }
     }
 
     private func mergeMonitoringReadings(_ reading: HardwareSnapshot) -> HardwareSnapshot {
@@ -570,6 +662,7 @@ final class AppStore {
     func suspend() {
         guard !isSuspended else { return }
         isSuspended = true
+        readingExpiryTask?.cancel()
         sleepModeRevision += 1
         sleepControl.stop()
         Task { try? await sleepControl.release() }
@@ -615,6 +708,7 @@ final class AppStore {
     }
 
     func stop() {
+        readingExpiryTask?.cancel()
         pollingTask?.cancel(); helperPollingTask?.cancel(); generation += 1
         started = false
         startupRestorePending = false
@@ -673,6 +767,7 @@ final class AppStore {
                let status = reply.status, status.desiredPolicies == newPolicies {
                 policies = newPolicies
                 displayPolicies = status.policies
+                if !reply.ownsSession { activePresetID = nil; activeBuiltIn = "automatic" }
                 helperSessionKnown = true
                 helperAvailable = reply.available && !status.recoveryBlocked
                 recoveryUnconfirmed = status.recoveryBlocked
@@ -730,6 +825,7 @@ final class AppStore {
         staleWriteRetry = false
         policies = newPolicies
         displayPolicies = expected
+        fanSafetyMessage = nil
         helperSessionKnown = true
         activePresetID = presetID; activeBuiltIn = builtIn
         syncActivePreset()
@@ -917,6 +1013,23 @@ final class AppStore {
         }
     }
 
+    private func safetyNotice(for status: SessionStatus) -> String? {
+        if status.recoveryBlocked { return text("恢复系统自动尚未确认。", "Automatic mode has not been confirmed.") }
+        if status.owner == nil && status.intentOwner != nil {
+            return text("暂由系统控制。读数恢复后，服务会重新验证预设。", "The system is in control. The service will recheck the preset when readings recover.")
+        }
+        switch status.recoveryReason {
+        case .thermalEmergency:
+            return text("系统热压力过高，已交还系统。冷却后可重新选择预设。", "Thermal pressure was too high. The system is in control. Select a preset again after cooling.")
+        case .controlFailure:
+            if status.message == SessionError.externallyControlled.localizedDescription {
+                return text("风扇控制权已改变，已停止调速。", "Fan control changed externally. The preset has stopped.")
+            }
+            return english ? "Fan control stopped. Check Connection & diagnostics for details." : status.message
+        default: return status.owner == nil ? nil : status.message
+        }
+    }
+
     private func refreshHelperSession() async {
         guard !controlPending else { return }
         helperStatusCheck += 1
@@ -929,6 +1042,10 @@ final class AppStore {
             managedFanStatus = reply.fanStatusManaged == true
             managedFanSleep = reply.fanSleepManaged == true
             helperConnectedThisLaunch = true
+            if let start = helperStatusGapStarted {
+                let elapsed = ProcessInfo.processInfo.systemUptime - start
+                sleepLog.event("fan", "status.resumed", "elapsed=\(elapsed) owns=\(reply.ownsSession) blocked=\(status.recoveryBlocked)")
+            }
             helperStatusPending = false
             helperSessionKnown = true
             helperConnectionFailed = false
@@ -963,8 +1080,10 @@ final class AppStore {
                 if policies != desired { policies = desired }
                 if displayPolicies != status.policies { displayPolicies = status.policies }
                 helperMessage = status.message ?? text("控制服务独立维持策略", "The service is maintaining the policy")
-                if fanSafetyMessage != status.message, let message = status.message { record(message) }
-                fanSafetyMessage = status.message
+                let notice = safetyNotice(for: status)
+                if fanSafetyMessage != notice, let message = status.message { record(message) }
+                fanSafetyMessage = notice
+                if !reply.ownsSession { activePresetID = nil; activeBuiltIn = "automatic" }
                 if reply.ownsSession && status.policies == desired {
                     if let lastControl, lastControl.policies == desired {
                         activePresetID = lastControl.presetID
@@ -1003,8 +1122,9 @@ final class AppStore {
             recoveryUnconfirmed = status.recoveryBlocked || (recoveryUnconfirmed && status.owner != nil && !reply.ownsSession)
             helperAvailable = reply.available && !recoveryUnconfirmed
             helperMessage = reply.available ? text("控制服务已连接", "Control service connected") : (status.message ?? text("控制暂不可用：未检测到可用的调速接口，或另一连接正在使用服务。", "Control unavailable: no compatible fan control interface or another active connection."))
-            let safetyMessage = reply.ownsSession ? status.message : nil
-            if fanSafetyMessage != safetyMessage, let safetyMessage { record(safetyMessage) }
+            let safetyMessage = reply.ownsSession || (status.owner == nil && status.intentOwner == nil)
+                ? safetyNotice(for: status) : nil
+            if fanSafetyMessage != safetyMessage, let safetyMessage { record(status.message ?? safetyMessage) }
             fanSafetyMessage = safetyMessage
             if let safetyMessage { helperMessage = safetyMessage }
             if displayPolicies != status.policies { displayPolicies = status.policies }
@@ -1050,7 +1170,10 @@ final class AppStore {
                 helperAvailable = false
                 helperStatusPending = true
                 let uptime = ProcessInfo.processInfo.systemUptime
-                if helperStatusGapStarted == nil { helperStatusGapStarted = uptime }
+                if helperStatusGapStarted == nil {
+                    helperStatusGapStarted = uptime
+                    sleepLog.event("fan", "status.waiting", "active=\(hasCustomControl) \(clientError.localizedDescription)")
+                }
                 helperStatusDelayed = uptime - (helperStatusGapStarted ?? uptime) >= 6
                 if !helperSessionKnown { helperMessage = helperStatusSyncMessage }
                 else if helperStatusDelayed { helperMessage = text("控制状态暂未更新。", "Control status has not updated.") }
@@ -1189,7 +1312,7 @@ final class AppStore {
     private func syncActivePreset() {
         guard let snapshot else { return }
         let useLastSelection = activePresetID == nil && activeBuiltIn == "automatic"
-        switch PresetSelection.resolve(policies: displayPolicies, in: snapshot, presets: presets,
+        switch PresetSelection.resolve(policies: displayPolicies, in: snapshot, presets: selectablePresets,
                                        preferredID: activePresetID ?? (useLastSelection ? lastControl?.presetID : nil),
                                        preferFullSpeed: activeBuiltIn == "full" || (useLastSelection && lastControl?.fullSpeed == true)) {
         case .preset(let id): activePresetID = id; activeBuiltIn = "custom"
@@ -1238,7 +1361,7 @@ final class AppStore {
         }
         // 写入失败时停止，传输结果未知时先查询状态；Reconcile unknown transport outcomes before retrying.
         startupRestorePending = false
-        let selection = PresetSelection.resolve(policies: lastControl.policies, in: snapshot, presets: presets,
+        let selection = PresetSelection.resolve(policies: lastControl.policies, in: snapshot, presets: selectablePresets,
                                                 preferredID: lastControl.presetID, preferFullSpeed: lastControl.fullSpeed)
         let id: UUID? = if case .preset(let id) = selection { id } else { nil }
         let retryEpoch = userControlEpoch, retryGeneration = generation

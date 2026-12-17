@@ -35,13 +35,13 @@ public struct FanReading: Identifiable, Codable, Sendable, Equatable {
 
     public func isFresh(at now: Date) -> Bool {
         guard let sampledAt, let rpm, rpm.isFinite, rpm >= 0 else { return false }
-        return (0...3).contains(now.timeIntervalSince(sampledAt))
+        return (0...HardwareSnapshot.readingLifetime).contains(now.timeIntervalSince(sampledAt))
     }
 
     /// 控制反馈不依赖 RPM 是否可读。 / Control feedback freshness is independent of RPM telemetry.
     public func isControlFresh(at now: Date) -> Bool {
         guard let date = controlSampledAt ?? sampledAt, mode != nil else { return false }
-        return (0...3).contains(now.timeIntervalSince(date))
+        return (0...HardwareSnapshot.readingLifetime).contains(now.timeIntervalSince(date))
     }
 }
 
@@ -59,11 +59,12 @@ public struct SensorReading: Identifiable, Codable, Sendable, Equatable {
 
     public func isFresh(at now: Date) -> Bool {
         guard let sampledAt, let celsius, celsius.isFinite else { return false }
-        return (0...3).contains(now.timeIntervalSince(sampledAt))
+        return (0...HardwareSnapshot.readingLifetime).contains(now.timeIntervalSince(sampledAt))
     }
 }
 
 public struct HardwareSnapshot: Codable, Sendable {
+    public static let readingLifetime: TimeInterval = 3
     public var model: String
     public var chip: String
     public var source: DataSource
@@ -109,7 +110,7 @@ public struct FanPreset: Codable, Sendable, Equatable, Identifiable {
 }
 
 public enum ControlError: Error, LocalizedError, Equatable {
-    case invalidRange, invalidRPM, invalidThresholds, missingSensor, staleSensor, missingFan, samplingInterrupted
+    case invalidRange, invalidRPM, invalidThresholds, missingSensor, staleSensor, missingFan, samplingInterrupted, temperatureReadInterrupted
     case duplicateFan, wrongDevice, readOnly, unsupportedFan, invalidName, duplicateName, invalidConfiguration, invalidSignature
 
     public var errorDescription: String? {
@@ -120,6 +121,7 @@ public enum ControlError: Error, LocalizedError, Equatable {
         case .missingSensor: "所选温度传感器不可用。"
         case .staleSensor: "温度数据已失效，已停止使用旧数据调速。"
         case .samplingInterrupted: "硬件采样耗时过长，已停止使用旧读数调速。"
+        case .temperatureReadInterrupted: "温度读取中断，暂时交由系统控制，等待完整的新读数。"
         case .missingFan: "预设中的风扇在当前设备上不可用。"
         case .duplicateFan: "同一只风扇不能同时应用两条策略。"
         case .wrongDevice: "预设属于其他设备或数据源，不能在这里应用。"

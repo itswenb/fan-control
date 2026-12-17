@@ -43,6 +43,9 @@ public enum PolicyValidator {
 /// 每个会话单独平滑目标。 / Smooth target changes independently for each session.
 public struct RampState: Sendable {
     private static let maximumSampleGap: TimeInterval = 3
+    private static let predictionSeconds: TimeInterval = 2
+    private static let maximumLeadCelsius = 3.0
+    private static let descentRPMPerSecond = 200.0
     private var previous: Double?
     private var lowerSamples = 0
     private var lastSample: Date?
@@ -64,8 +67,8 @@ public struct RampState: Sendable {
         temperatures.removeAll { uptime - $0.uptime > 5 }
         temperatures.append((uptime, temperature))
         let headroom = max(0, high - temperature)
-        let lead = min(8 * heatingRate, 10, headroom * 0.5)
-        // 留出全速余量，让原始温度单独触发阈值保护。
+        // 短时突发只适度提前散热，剩余温差至少保留一半，实测达到上限才触发全速。
+        let lead = min(Self.predictionSeconds * heatingRate, Self.maximumLeadCelsius, headroom * 0.5)
         return PolicyValidator.target(for: policy, fan: fan, temperature: temperature + lead)
     }
 
@@ -115,7 +118,7 @@ public struct RampState: Sendable {
             if descending {
                 lowerSamples = min(3, lowerSamples + 1)
                 if lowerSamples < 3 { return previous }
-                commanded = max(target, previous - 100 * elapsed)
+                commanded = max(target, previous - Self.descentRPMPerSecond * elapsed)
             }
         }
         if commanded == target { lowerSamples = 0 }

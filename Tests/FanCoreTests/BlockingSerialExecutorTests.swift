@@ -60,6 +60,13 @@ private actor FanLeaseProbe {
 }
 
 struct BlockingSerialExecutorTests {
+    @Test func slowSamplingConsumesTheIntervalWithoutSchedulingCatchUpBursts() {
+        #expect(FanSamplingCadence.control.delay(after: 0.75) == 0.25)
+        #expect(FanSamplingCadence.monitoring.delay(after: 1.25) == 0.75)
+        #expect(FanSamplingCadence.control.delay(after: 2.456) == 0.2)
+        #expect(FanSamplingCadence.monitoring.delay(after: 4) == 0.2)
+    }
+
     @Test func blockedHardwareWorkDoesNotBlockIndependentWorker() async {
         let started = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
         let blocked = BlockingProbe(), independent = IndependentProbe()

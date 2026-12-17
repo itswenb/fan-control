@@ -183,7 +183,7 @@ public final class ControlSession {
         try ControlTemperatureSource.validate(temperatureSources, for: requested)
         let snapshot: HardwareSnapshot
         do { snapshot = try driver.controlSnapshot(temperatureSources: temperatureSources) }
-        catch ControlError.samplingInterrupted { throw SessionError.readingsNotReady }
+        catch ControlError.samplingInterrupted, ControlError.temperatureReadInterrupted { throw SessionError.readingsNotReady }
         lastSnapshot = snapshot
         guard ownerConnected() else { throw SessionError.notOwner }
         for policy in requested where policy.mode != .automatic && !touched.contains(policy.fanID) {
@@ -280,7 +280,19 @@ public final class ControlSession {
             guard ownerConnected() else { throw SessionError.notOwner }
             try verifyOwnership(in: snapshot)
             try validateControlSample(policies, in: snapshot, at: max(now, snapshot.timestamp, clock()), wroteInCycle: false)
-            try update(snapshot: snapshot, now: now, ownerConnected: ownerConnected)
+            do {
+                try update(snapshot: snapshot, now: now, ownerConnected: ownerConnected)
+            } catch let expired as ExpiredControlSample where expired.wroteInCycle && !targetsAtMaximum(in: snapshot) {
+                // 已确认的慢写可能耗尽另一只风扇的采样预算。只补采一次，绝不重放旧目标。
+                guard ownerConnected() else { throw SessionError.notOwner }
+                let fresh = try driver.controlSnapshot(temperatureSources: temperatureSources)
+                guard ownerConnected() else { throw SessionError.notOwner }
+                lastSnapshot = fresh
+                self.lastSnapshot = fresh
+                try verifyOwnership(in: fresh)
+                try validateControlSample(policies, in: fresh, at: max(now, fresh.timestamp, clock()), wroteInCycle: true)
+                try update(snapshot: fresh, now: now, ownerConnected: ownerConnected, alreadyWrote: true)
+            }
             if samplingFallback || missingFeedbackCycles > 0 {
                 samplingFallback = false; message = nil
             }
@@ -314,6 +326,9 @@ public final class ControlSession {
             unavailableControlFeedback()
         } catch SessionError.notOwner {
             recover(reason: "客户端连接中断，恢复系统自动。", cause: .disconnected)
+        } catch ControlError.temperatureReadInterrupted {
+            releaseAfterReadInterruption(reason: ControlError.temperatureReadInterrupted.localizedDescription,
+                                         cause: .samplingInterrupted, ownerConnected: ownerConnected)
         } catch ControlError.samplingInterrupted {
             guard policies.contains(where: { $0.mode == .sensor }) else {
                 recover(reason: ControlError.samplingInterrupted.localizedDescription, cause: .samplingInterrupted)
@@ -344,15 +359,24 @@ public final class ControlSession {
         guard !sleeping else { return }
         sleeping = true
         guard owner != nil, pending.isEmpty, !journalFailure else { return }
+        releaseAfterReadInterruption(reason: "系统睡眠，风扇暂时交由系统控制。", cause: .sleeping)
+    }
+
+    /// 中断时先检查是否被外部接管，再交还仍由本会话管理的风扇。 / Check ownership before releasing fans after an interruption.
+    private func releaseAfterReadInterruption(reason: String, cause: RecoveryReason, ownerConnected: () -> Bool = { true }) {
         do {
             try verifyOwnership(in: driver.controlSnapshot(temperatureSources: []))
         } catch let takeover as ExternalFanTakeover {
             recoverWithoutTakingOver(takeover.fans)
             return
         } catch {
-            // 反馈缺失时仍交还恢复日志记录的风扇，以免休眠期间遗留手动模式。
+            // 反馈缺失时仍交还恢复日志记录的风扇，以免遗留手动模式。
         }
-        recover(reason: "系统睡眠，风扇暂时交由系统控制。", cause: .sleeping)
+        guard ownerConnected() else {
+            recover(reason: "控制请求已取消，恢复系统自动。", cause: .disconnected)
+            return
+        }
+        recover(reason: reason, cause: cause)
     }
 
     /// 唤醒后由正常控制周期重新验证硬件。 / Revalidate the hardware on the normal control cycle after wake.
@@ -382,8 +406,8 @@ public final class ControlSession {
         removalOwner = nil
     }
 
-    private func update(snapshot: HardwareSnapshot, now: Date, ownerConnected: () -> Bool) throws {
-        var wroteInCycle = false
+    private func update(snapshot: HardwareSnapshot, now: Date, ownerConnected: () -> Bool, alreadyWrote: Bool = false) throws {
+        var wroteInCycle = alreadyWrote
         for policy in policies where policy.mode != .automatic {
             guard let fan = snapshot.fans.first(where: { $0.id == policy.fanID }) else { throw ControlError.missingFan }
             func checkBeforeWrite() throws {
@@ -435,13 +459,17 @@ public final class ControlSession {
         }
     }
 
-    /// 仅在全部风扇重新读回全速时保留控制。 / Keep control only after every fan is freshly confirmed at maximum.
-    private func allFansConfirmedMaximum(in previous: HardwareSnapshot, ownerConnected: () -> Bool) throws -> Bool {
-        guard !touched.isEmpty, touched.allSatisfy({ id in
+    private func targetsAtMaximum(in previous: HardwareSnapshot) -> Bool {
+        !touched.isEmpty && touched.allSatisfy { id in
             guard let fan = previous.fans.first(where: { $0.id == id }), let maximum = fan.validRange?.upperBound,
                   let target = confirmedTargets[id] else { return false }
             return abs(target - maximum) <= 1
-        }) else { return false }
+        }
+    }
+
+    /// 仅在全部风扇重新读回全速时保留控制。 / Keep control only after every fan is freshly confirmed at maximum.
+    private func allFansConfirmedMaximum(in previous: HardwareSnapshot, ownerConnected: () -> Bool) throws -> Bool {
+        guard targetsAtMaximum(in: previous) else { return false }
         guard ownerConnected() else { throw SessionError.notOwner }
         let fresh = try driver.controlSnapshot(temperatureSources: [])
         guard ownerConnected() else { throw SessionError.notOwner }

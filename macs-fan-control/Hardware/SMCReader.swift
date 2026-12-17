@@ -159,6 +159,8 @@ public final class SMCDevice: FanControlDriver {
     private let allowWrites: Bool
     private let uptime: () -> TimeInterval
     private var supportedFans = Set<String>()
+    // 只用于判断是否需要重读。当前轮的可写能力仍由 supportedFans 和实时反馈决定。
+    private var knownControlFans = Set<String>()
     private var controlFanMetadata: (uptime: TimeInterval, fans: [FanReading])?
     private var controlDescriptors: [String: SMCFanControl] = [:]
     private var temperatureLayout: (readings: [SensorReading], sources: [ControlTemperatureSource])?
@@ -186,6 +188,7 @@ public final class SMCDevice: FanControlDriver {
     public func reset() {
         connection = nil; temperatureSampler = nil
         supportedFans = []
+        knownControlFans = []
         controlFanMetadata = nil
         controlDescriptors = [:]
         temperatureLayout = nil
@@ -229,6 +232,7 @@ public final class SMCDevice: FanControlDriver {
     public func controlSnapshot(temperatureSources: [ControlTemperatureSource]) throws -> HardwareSnapshot {
         let started = uptime()
         let connection = try openConnection()
+        knownControlFans.formUnion(supportedFans)
         var snapshot: HardwareSnapshot
         if let cached = controlFanMetadata, started >= cached.uptime, started - cached.uptime < 300 {
             let fans = try cached.fans.map { old in
@@ -255,19 +259,28 @@ public final class SMCDevice: FanControlDriver {
                 controlFanMetadata = (uptime(), snapshot.fans)
             }
         }
+        // 已识别的模式或目标键可能短暂不可读。每轮至多重开一次，清除负缓存并重新核对全部风扇。
+        var reopened = false
+        func refreshConnection() throws {
+            try connection.reopen()
+            reopened = true
+            controlFanMetadata = nil; controlDescriptors = [:]
+            snapshot = try fanSnapshot(includeNames: false, includeRPM: false)
+        }
+        if !knownControlFans.isSubset(of: supportedFans) { try refreshConnection() }
         // 温度的预算从实际采温开始，静态能力读取不消耗温度有效期。
         var temperatureStarted = uptime()
         func checkTemperatureDeadline() throws {
             guard uptime() - temperatureStarted <= 3 else { throw ControlError.samplingInterrupted }
         }
         if !temperatureSources.isEmpty {
-            snapshot.sensors = try readTemperatures(temperatureSources, connection: connection, checkDeadline: checkTemperatureDeadline)
-            if snapshot.sensors.contains(where: { !$0.isFresh(at: Date()) }) {
-                try connection.reopen()
-                controlFanMetadata = nil; controlDescriptors = [:]
-                snapshot = try fanSnapshot(includeNames: false, includeRPM: false)
+            snapshot.sensors = try readTemperatures(temperatureSources, connection: connection,
+                                                     reportReadFailure: reopened, checkDeadline: checkTemperatureDeadline)
+            if !reopened && snapshot.sensors.contains(where: { !$0.isFresh(at: Date()) }) {
+                try refreshConnection()
                 temperatureStarted = uptime()
-                snapshot.sensors = try readTemperatures(temperatureSources, connection: connection, checkDeadline: checkTemperatureDeadline)
+                snapshot.sensors = try readTemperatures(temperatureSources, connection: connection,
+                                                         reportReadFailure: true, checkDeadline: checkTemperatureDeadline)
             }
         }
         guard snapshot.fans.allSatisfy({ $0.mode == nil || $0.isControlFresh(at: Date()) }) else { throw ControlError.samplingInterrupted }
@@ -294,6 +307,7 @@ public final class SMCDevice: FanControlDriver {
     }
 
     private func readTemperatures(_ temperatureSources: [ControlTemperatureSource], connection: any SMCTransport,
+                                  reportReadFailure: Bool = false,
                                   checkDeadline: () throws -> Void = {}) throws -> [SensorReading] {
         let keys = Set(temperatureSources.flatMap(\.keys))
         func isSMCKey(_ key: String) -> Bool { key.hasPrefix("T") && SMCCodec.fourCC(key) != nil }
@@ -302,7 +316,12 @@ public final class SMCDevice: FanControlDriver {
             try checkDeadline()
             // 阻塞读取何时取得值无法证明；以调用开始时间作为保守上界。 / A blocked read may have obtained its value before returning.
             let sampledAt = Date()
-            if let value = connection.number(key), value.isFinite { values[key] = (value, sampledAt) }
+            // 区分传输中断和读到了不可信的数值，后者仍须停止调速。
+            if let raw = try? connection.read(key) {
+                if let value = SMCCodec.decode(type: raw.type, bytes: raw.bytes) { values[key] = (value, sampledAt) }
+            } else if reportReadFailure {
+                throw ControlError.temperatureReadInterrupted
+            }
             try checkDeadline()
         }
         // 只有所选源含 HID 测点时才调用库；库目前按批次读取 HID，结果仅保留所需项。

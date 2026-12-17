@@ -295,7 +295,7 @@ struct ControlSamplingTests {
         let steps: [(temperature: Double, target: Double)] = [
             (60.25, 2_897), (59.8, 2_897), (60.2, 2_897), (59.9, 2_897),
             (65, 3_572), (55, 3_572), (55, 3_572), (64.9, 3_572),
-            (55, 3_572), (55, 3_572), (55, 3_472), (55, 3_372),
+            (55, 3_572), (55, 3_572), (55, 3_372), (55, 3_172),
             (79.75, 5_955), (80, 6_000)
         ]
         for (index, (temperature, target)) in steps.enumerated() {
@@ -435,6 +435,62 @@ struct ControlSamplingTests {
         #expect(result.0)
         #expect(result.1)
         #expect(result.2 == ["F0Tg"])
+    }
+
+    @Test(arguments: ["F0md", "F1Tg"])
+    func transientFeedbackLossReopensOnceAndRevalidatesBothFans(key: String) throws {
+        let smc = MemorySMC(), client = UUID()
+        let device = SMCDevice(allowWrites: true, connection: smc, monitoringTemperatures: { _ in [] })
+        let session = try ControlSession(driver: device, journal: SamplingJournal())
+        let policies = ["F0", "F1"].map { FanPolicy(fanID: $0, mode: .sensor, sensorID: "Tp01", low: 55, high: 85) }
+        let source = ControlTemperatureSource(id: "Tp01", group: .cpu, keys: ["Tp01"])
+        try session.apply(policies, temperatureSources: [source], client: client, uptime: 10, now: Date())
+        smc.writes = []
+        smc.set("Tp01", 88)
+        smc.unavailableOnNextRead.insert(key)
+        session.tick(uptime: 11, now: Date())
+        #expect(smc.reopens == 1 && session.status.owner == client)
+        #expect(smc.writes == ["F0Tg", "F1Tg"])
+        #expect(smc.number("F0Tg") == 6_000 && smc.number("F1Tg") == 6_000)
+    }
+
+    @Test func feedbackStillUnavailableAfterReopenCanRecoverOnNextTick() throws {
+        let smc = MemorySMC(), client = UUID()
+        let device = SMCDevice(allowWrites: true, connection: smc, monitoringTemperatures: { _ in [] })
+        let session = try ControlSession(driver: device, journal: SamplingJournal())
+        let rule = FanPolicy(fanID: "F0", mode: .sensor, sensorID: "Tp01", low: 55, high: 85)
+        let source = ControlTemperatureSource(id: "Tp01", group: .cpu, keys: ["Tp01"])
+        try session.apply([rule], temperatureSources: [source], client: client, uptime: 10, now: Date())
+        smc.writes = []
+        smc.set("Tp01", 90)
+        smc.unavailableOnNextRead.insert("F0md")
+        smc.onReopen = { [unowned smc] in smc.unavailableOnNextRead.insert("F0md") }
+        session.tick(uptime: 11, now: Date())
+        #expect(smc.reopens == 1 && smc.writes.isEmpty)
+        smc.onReopen = nil
+        session.tick(uptime: 12, now: Date())
+        #expect(smc.reopens == 2 && session.status.owner == client && session.status.message == nil)
+        #expect(smc.writes == ["F0Tg"] && smc.number("F0Tg") == 6_000)
+    }
+
+    @Test func interruptedTemperatureTransportReleasesUntilTheEntireAverageIsAvailable() throws {
+        let smc = MemorySMC(), client = UUID(), journal = SamplingJournal()
+        let device = SMCDevice(allowWrites: true, connection: smc, monitoringTemperatures: { _ in [] })
+        let session = try ControlSession(driver: device, journal: journal, uptimeClock: { 0 })
+        let source = ControlTemperatureSource(id: SensorCatalog.cpuAverageKey, group: .cpu, keys: ["Tp01", "Tp09"])
+        let rule = FanPolicy(fanID: "F0", mode: .sensor, sensorID: source.id, low: 55, high: 85)
+        try session.apply([rule], temperatureSources: [source], client: client, uptime: 10, now: Date())
+        smc.values.removeValue(forKey: "Tp09")
+        session.tick(uptime: 11, now: Date())
+        #expect(session.status.owner == nil && journal.fans.isEmpty && smc.values["F0md"]?.bytes == [0])
+        #expect(session.status.intentOwner == client && session.status.recoveryReason == .samplingInterrupted)
+        smc.writes = []
+        session.tick(uptime: 12, now: Date())
+        #expect(smc.writes.isEmpty)
+        smc.set("Tp01", 90)
+        smc.set("Tp09", 88)
+        session.tick(uptime: 14, now: Date())
+        #expect(session.status.owner == client && smc.number("F0Tg") == 6_000)
     }
 
     @Test func temporarilyUnavailableKeyAfterPowerRecoveryIsNotCachedForever() throws {

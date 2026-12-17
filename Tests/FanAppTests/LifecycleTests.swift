@@ -103,7 +103,9 @@ private final class MemoryReader: HardwareSampling {
         let now = Date()
         driver.value.timestamp = now
         driver.value.fans[0].sampledAt = now
-        driver.value.sensors[0].sampledAt = stale ? now.addingTimeInterval(-10) : now
+        for index in driver.value.sensors.indices {
+            driver.value.sensors[index].sampledAt = stale ? now.addingTimeInterval(-10) : now
+        }
         return driver.value
     }
 }
@@ -126,6 +128,7 @@ private final class MemoryService: ControlServiceConnection {
     var controlSnapshotOverride: HardwareSnapshot?
     var holdRestore = false
     var holdStatus = false
+    var unavailableStatuses = 0
     var statusError: HelperClientError?
     var failApply = false
     var applyRejection: String?
@@ -202,7 +205,9 @@ private final class MemoryService: ControlServiceConnection {
             do { try session.release(client: client) }
             catch { throw HelperClientError.remote(error.localizedDescription) }
         case .status:
+            if statusContinuation != nil { throw HelperClientError.stateUnavailable }
             if holdStatus { await withCheckedContinuation { statusContinuation = $0 } }
+            if unavailableStatuses > 0 { unavailableStatuses -= 1; throw HelperClientError.stateUnavailable }
             if let statusError { throw statusError }
         default: break
         }
@@ -261,6 +266,33 @@ private final class Fixture {
 
 @MainActor
 struct LifecycleTests {
+    @Test func recognizedLoadCurvesFollowLanguageAndReleaseToDailyUsage() async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.driver.value.sensors.append(SensorReading(id: SensorCatalog.cpuAverageKey, name: "CPU", group: .cpu,
+                                                    celsius: 55, sampledAt: Date()))
+        f.store.snapshot = f.driver.value
+        f.store.settings.language = .english
+        let medium = FanPolicy(fanID: "F0", mode: .sensor, sensorID: SensorCatalog.cpuAverageKey, low: 60, high: 90)
+        let high = FanPolicy(fanID: "F0", mode: .sensor, sensorID: SensorCatalog.cpuAverageKey, low: 55, high: 85)
+        try await f.store.apply([medium])
+        #expect(f.store.activePresetName == "Medium Load")
+        f.store.settings.language = .chinese
+        #expect(f.store.activePresetName == "中负载")
+        try await f.store.apply([high])
+        #expect(f.store.activePresetName == "高负载")
+        f.store.settings.language = .english
+        #expect(f.store.activePresetName == "High Load")
+        #expect(f.store.currentPresets.isEmpty)
+        #expect(f.service.applyCount == 2)
+        f.store.restoreAutomatic()
+        try await waitUntil { f.service.requests.contains(.restore) && !f.store.controlPending }
+        #expect(f.store.activePresetName == "System (Daily Usage)")
+        f.store.settings.language = .chinese
+        #expect(f.store.activePresetName == "系统（日常使用）")
+        #expect(f.driver.value.fans[0].mode == .automatic)
+    }
+
     @Test func managedSystemKeepsMonitoringWithoutPollingControl() async throws {
         let f = try Fixture()
         defer { f.close() }
@@ -271,6 +303,63 @@ struct LifecycleTests {
         let samples = f.reader.samples
         try await waitUntil { f.reader.samples >= samples + 2 }
         #expect(f.service.requests.filter { $0 == .status }.count == statusRequests)
+    }
+
+    @Test func loadPresetsUseOnlyControllableFansAndRequireCPUReadings() throws {
+        let f = try Fixture()
+        defer { f.close() }
+        #expect(f.store.loadPresets.isEmpty)
+        var hardware = f.driver.value
+        hardware.fans.append(FanReading(id: "F1", name: "Right", rpm: 2_000, minimum: 2_000, maximum: 9_072, controlSupported: true))
+        hardware.fans.append(FanReading(id: "F2", name: "Monitor", rpm: nil, minimum: nil, maximum: nil))
+        hardware.sensors.append(SensorReading(id: SensorCatalog.cpuAverageKey, name: "CPU", group: .cpu, celsius: 62, sampledAt: Date()))
+        f.store.snapshot = hardware
+        f.store.settings.unit = .fahrenheit
+        let builtIns = f.store.loadPresets
+        try #require(builtIns.count == 2)
+        #expect(builtIns[0].id != builtIns[1].id)
+        for preset in builtIns {
+            #expect(preset.policies.map(\.fanID) == ["F0", "F1"])
+            #expect(preset.policies.allSatisfy { $0.mode == .sensor && $0.sensorID == SensorCatalog.cpuAverageKey })
+            try PolicyValidator.validate(preset.policies, in: hardware, at: Date())
+        }
+        #expect(f.store.loadPresetSummary(builtIns[0]).contains("140–194°F"))
+        #expect(f.store.loadPresetSummary(builtIns[1]).contains("131–185°F"))
+        hardware.fans.removeAll()
+        f.store.snapshot = hardware
+        #expect(f.store.loadPresets.isEmpty)
+    }
+
+    @Test func loadPresetSurvivesWakeWithIdenticalNamedCurveAndDisplaysPendingRecovery() async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.driver.value.sensors.append(SensorReading(id: SensorCatalog.cpuAverageKey, name: "CPU", group: .cpu,
+                                                    celsius: 55, sampledAt: Date()))
+        f.store.snapshot = f.driver.value
+        f.store.settings.language = .english
+        let high = try #require(f.store.loadPresets.last)
+        let named = FanPreset(name: "Build", model: "test", source: .live, policies: high.policies)
+        f.store.presets = [named]
+        f.store.applyPreset(high)
+        try await waitUntil { f.store.activePresetID == high.id }
+        f.store.suspend()
+        f.store.resume()
+        try await waitUntil { f.service.applyCount == 2 && !f.store.controlPending }
+        #expect(f.store.activePresetName == "High Load" && f.store.activePresetID == high.id)
+        f.service.managedFanLifecycle = true
+        f.driver.interruptedControlReads = 1
+        f.driver.interruptedFanOnlyReads = 1
+        f.service.session.tick(uptime: ProcessInfo.processInfo.systemUptime, now: Date())
+        try await waitUntil { f.store.displayPolicies.isEmpty && f.store.hasCustomControl }
+        #expect(f.store.activePresetID == nil)
+        #expect(f.store.activePresetName == "Waiting for readings")
+        f.driver.value.sensors[1].sampledAt = Date()
+        f.service.session.tick(uptime: ProcessInfo.processInfo.systemUptime + 10, now: Date())
+        try await waitUntil { f.store.displayPolicies == high.policies }
+        #expect(f.store.activePresetID == high.id && f.service.applyCount == 2)
+        f.store.applyPreset(named)
+        try await waitUntil { f.store.activePresetID == named.id }
+        #expect(f.store.activePresetName == "Build")
     }
 
     @Test func managedSleepDoesNotSendRestoreOrReapplyFromTheApp() async throws {
@@ -288,6 +377,106 @@ struct LifecycleTests {
         try await waitUntil { f.store.snapshot != nil && f.store.helperAvailable }
         #expect(f.service.applyCount == 1 && !f.service.requests.contains(.restore))
         #expect(f.service.session.status.policies == [f.policy])
+    }
+
+    @Test func openingMenuDuringStatusReadUsesThePendingReply() async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.service.managedFanLifecycle = true
+        try await f.store.apply([f.policy])
+        f.service.holdStatus = true
+        f.store.start()
+        try await waitUntil { f.service.statusContinuation != nil }
+        let samples = f.reader.samples
+        f.store.setMenuPresented(true)
+        try await waitUntil { f.reader.samples > samples }
+        #expect(f.service.requests.filter { $0 == .status }.count == 1)
+        #expect(!f.store.helperStatusPending)
+        f.service.holdStatus = false
+        f.service.statusContinuation?.resume(); f.service.statusContinuation = nil
+        try await waitUntil(timeout: 0.8) { f.store.helperMessage == f.store.text("控制服务独立维持策略", "The service is maintaining the policy") }
+        #expect(f.store.canControl && f.service.applyCount == 1 && f.driver.restores == 0)
+    }
+
+    @Test func healthyManagedCurveChecksAtDisplayRateWithoutReapplying() async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.service.managedFanLifecycle = true
+        try await f.store.apply([f.policy])
+        f.store.start()
+        try await waitUntil { f.service.requests.contains(.status) }
+        try await Task.sleep(for: .milliseconds(1_250))
+        #expect(f.service.requests.filter { $0 == .status }.count == 1)
+        try await waitUntil { f.service.requests.filter { $0 == .status }.count >= 2 }
+        #expect(f.service.applyCount == 1 && f.driver.restores == 0)
+    }
+
+    @Test func staticIconSkipsMonitoringAndChecksControlImmediatelyOnOpen() async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.service.managedFanLifecycle = true
+        f.store.settings.menuDisplay = .none
+        f.store.settings.animateMenuIcon = false
+        f.store.setDetailedMonitoring(false)
+        try await f.store.apply([f.policy])
+        f.store.start()
+        try await waitUntil { f.service.requests.contains(.status) }
+        let samples = f.reader.samples
+        try await Task.sleep(for: .milliseconds(2_200))
+        #expect(f.service.requests.filter { $0 == .status }.count == 1)
+        #expect(f.reader.samples == samples)
+        f.service.session.tick(uptime: ProcessInfo.processInfo.systemUptime, now: Date(), thermalEmergency: true)
+        f.store.setMenuPresented(true)
+        try await waitUntil(timeout: 1) { f.store.fanSafetyMessage != nil && f.reader.samples > samples }
+        #expect(!f.store.hasCustomControl && f.service.applyCount == 1)
+    }
+
+    @Test func blockedRPMExpiresWithoutPollingTheManagedService() async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.service.managedFanLifecycle = true
+        f.store.settings.menuDisplay = .fan
+        f.store.setDetailedMonitoring(false)
+        f.store.snapshot?.fans[0].sampledAt = Date().addingTimeInterval(-2.4)
+        f.reader.holdSample = true
+        f.store.start()
+        try await waitUntil { f.reader.sampleContinuation != nil && f.service.requests.contains(.status) }
+        #expect(f.store.menuLines == ["2000 RPM"])
+        try await waitUntil(timeout: 1.5) { f.store.menuLines == ["— RPM"] }
+        #expect(f.service.requests.filter { $0 == .status }.count == 1)
+        #expect(f.reader.samples == 1)
+    }
+
+    @Test func singleMissingStatusIsRecheckedBeforeTheNextControlInterval() async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.service.managedFanLifecycle = true
+        try await f.store.apply([f.policy])
+        f.service.unavailableStatuses = 1
+        f.store.start()
+        try await waitUntil { f.store.helperStatusPending }
+        #expect(!f.store.canControl && f.store.displayPolicies == [f.policy])
+        try await waitUntil(timeout: 0.8) { f.store.canControl && !f.store.helperStatusPending }
+        #expect(f.service.requests.filter { $0 == .status }.count == 2)
+        #expect(f.service.applyCount == 1 && f.driver.restores == 0 && f.service.disconnects == 0)
+    }
+
+    @Test(arguments: [false, true])
+    func menuSamplesOnlyWhenSharedTemperatureWillExpireBeforeNextStatus(expiring: Bool) async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.service.managedFanLifecycle = true
+        try await f.store.apply([f.policy])
+        f.store.settings.sensorID = "T0"
+        var shared = f.driver.value
+        shared.sensors[0].sampledAt = Date().addingTimeInterval(expiring ? -2.3 : 0)
+        f.service.controlSnapshotOverride = shared
+        f.store.start()
+        try await waitUntil { f.reader.fullSamples > 0 && f.store.helperMessage == f.store.text("控制服务独立维持策略", "The service is maintaining the policy") }
+        f.store.setDetailedMonitoring(false)
+        try await waitUntil { !f.reader.selectedSources.isEmpty }
+        #expect(f.reader.selectedSources.last?.map(\.id) == (expiring ? ["T0"] : []))
+        #expect(f.service.applyCount == 1 && f.driver.restores == 0)
     }
 
     @Test func managedStatusGapsLeaveControlRunningButATrueDisconnectDoesNotReplay() async throws {
@@ -939,6 +1128,7 @@ struct LifecycleTests {
         #expect(f.service.applyCount == 1)
         #expect(f.store.displayPolicies.isEmpty)
         #expect(f.driver.value.fans[0].mode == (thermal ? .automatic : .fixed))
+        #expect(f.store.fanSafetyMessage != nil)
         if !thermal { #expect(f.driver.value.fans[0].target == 5_000) }
     }
 

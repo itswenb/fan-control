@@ -119,13 +119,21 @@ struct MenuBarView: View {
             if store.connectionError != nil { Label(store.text("硬件连接异常", "Hardware connection issue"), systemImage: "exclamationmark.circle").foregroundStyle(.orange) }
             if let message = store.fanSafetyMessage {
                 Label(message, systemImage: "fan.fill").font(.caption).foregroundStyle(.orange)
+            } else if store.helperStatusDelayed {
+                Label(store.helperMessage, systemImage: "clock").font(.caption).foregroundStyle(.secondary)
             }
             Divider()
             HStack {
             Menu(store.activePresetName) {
-                Button(store.modeName(.automatic)) {
+                Button(store.dailyPresetName) {
                     if !store.canControl && !store.helperStatusPending { showMainWindow() }
                     store.restoreAutomatic()
+                }
+                ForEach(store.loadPresets) { preset in
+                    Button(preset.name) {
+                        if !store.canControl { showMainWindow() }
+                        store.applyPreset(preset)
+                    }
                 }
                 Button(store.text("全速散热", "Full speed")) {
                     guard store.canControl else {
@@ -141,6 +149,7 @@ struct MenuBarView: View {
                         }
                     }
                 }
+                if !store.currentPresets.isEmpty { Divider() }
                 ForEach(store.currentPresets) { preset in
                     Button(preset.name) {
                         if !store.canControl { showMainWindow() }
@@ -194,7 +203,7 @@ struct MenuBarView: View {
                     }
                 }
             }
-        }.padding(18).frame(width: 320).task { store.start() }
+        }.padding(18).frame(width: 360).task { store.start() }
             #if DEBUG
             .background(UIInspection(isMenu: true))
             #endif

@@ -374,8 +374,10 @@ listener.delegate = delegate
 listener.resume()
 Task(priority: .userInitiated) {
     while !Task.isCancelled {
+        let started = ProcessInfo.processInfo.systemUptime
         await worker.tick()
-        try? await Task.sleep(for: .seconds(1))
+        let elapsed = ProcessInfo.processInfo.systemUptime - started
+        try? await Task.sleep(for: .seconds(FanSamplingCadence.control.delay(after: elapsed)))
     }
 }
 Task(priority: .userInitiated) {

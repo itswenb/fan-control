@@ -41,7 +41,7 @@ struct PresetsView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 24) {
+        VStack(alignment: .leading, spacing: 18) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(store.text("管理预设", "Manage presets")).font(.title3.weight(.semibold))
@@ -53,8 +53,15 @@ struct PresetsView: View {
                 Button(store.text("完成", "Done")) { dismiss() }.keyboardShortcut(.cancelAction)
             }
             VStack(spacing: 0) {
-                builtInRow(icon: "leaf", title: store.modeName(.automatic),
+                builtInRow(icon: "leaf", title: store.dailyPresetName,
                            subtitle: store.text("交还所有风扇，由系统管理散热。", "Let the system manage all fan speeds.")) { store.restoreAutomatic() }
+                ForEach(store.loadPresets) { preset in
+                    Divider().padding(.leading, 62)
+                    builtInRow(icon: "thermometer.medium", title: preset.name,
+                               subtitle: store.loadPresetSummary(preset), active: store.activePresetID == preset.id) {
+                        store.applyPreset(preset)
+                    }
+                }
                 Divider().padding(.leading, 62)
                 builtInRow(icon: "wind", title: store.text("全速散热", "Full speed"),
                            subtitle: store.text("所有可调速风扇使用各自允许的最高转速。", "Run every controllable fan at its maximum supported speed.")) {
@@ -100,7 +107,7 @@ struct PresetsView: View {
                     }.dataPanel()
                 }
             }
-        }.padding(28).frame(width: 690, height: 470)
+        }.padding(28).frame(width: 690, height: 560)
         .background(WindowBackdrop().ignoresSafeArea())
         .sheet(item: activeSheet) { sheet in
             switch sheet {
@@ -116,16 +123,19 @@ struct PresetsView: View {
         } message: { Text(store.text("删除不会改变正在运行的风扇策略。", "Deleting does not change the running fan policy.")) }
     }
 
-    private func builtInRow(icon: String, title: String, subtitle: String, action: @escaping () -> Void) -> some View {
+    private func builtInRow(icon: String, title: String, subtitle: String, active: Bool = false, action: @escaping () -> Void) -> some View {
         HStack(spacing: 14) {
             Image(systemName: icon).font(.title3).foregroundStyle(Color.accentColor).frame(width: 28)
             VStack(alignment: .leading, spacing: 5) {
-                Text(title).font(.headline)
+                HStack {
+                    Text(title).font(.headline)
+                    if active { Text(store.text("使用中", "Active")).font(.caption).foregroundStyle(Color.accentColor) }
+                }
                 Text(subtitle).font(.callout).foregroundStyle(.secondary)
             }
             Spacer()
             Button(store.text("应用", "Apply"), action: action).disabled(store.controlPending)
-        }.padding(18)
+        }.padding(.horizontal, 18).padding(.vertical, 12)
     }
     private func summary(_ preset: FanPreset) -> String {
         preset.policies.map { policy in
