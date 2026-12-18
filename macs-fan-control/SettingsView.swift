@@ -177,7 +177,7 @@ struct MenuBarView: View {
             if store.sleepModeChanging || store.sleepControl.pending || (store.helperInstalling && store.sleepControl.needsRelease) {
                 Label(store.text("正在更新电源状态…", "Updating power state…"), systemImage: "clock")
                     .font(.caption).foregroundStyle(.secondary)
-            } else if let detail = store.sleepActionError ?? (store.sleepMode != .keepAwake ? store.sleepControl.message : nil) {
+            } else if let detail = store.sleepActionError ?? (store.sleepMode != .keepAwake ? store.sleepControl.displayMessage(english: store.english) : nil) {
                 Text(detail).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             } else {
                 Text(sleepModeDescription)

@@ -9,7 +9,28 @@ final class SleepInhibitionController {
     enum Phase { case off, enabling, on, disabling, unknown }
     private(set) var phase: Phase = .off
     private(set) var status: SleepInhibitionStatus?
-    private(set) var message: String?
+    private enum PollIssue: Equatable {
+        case unconfirmed, otherClient, failed(String)
+    }
+    private var pollIssue: PollIssue?
+    private var detail: String?
+    var message: String? { displayMessage(english: false) }
+
+    /// 只在本连接有防休眠会话或待恢复操作时提示等待。 / Show delays only for a live session or pending recovery.
+    func displayMessage(english: Bool) -> String? {
+        if phase == .unknown, status?.recoveryPending == true {
+            return detail ?? (english ? "The service has not confirmed that sleep settings were restored." : "睡眠设置恢复尚未确认。")
+        }
+        switch pollIssue {
+        case .unconfirmed where needsRelease:
+            return detail ?? (english ? "Waiting for the service to confirm sleep prevention status." : "防休眠状态暂未确认，正在等待服务响应。")
+        case .otherClient:
+            return english ? "Another connection is managing sleep prevention." : "防休眠会话由另一连接持有。"
+        case .failed(let reason): return reason
+        default: return detail
+        }
+    }
+
     var onChange: (() -> Void)?
     var isOn: Bool { phase == .on || phase == .unknown }
     var pending: Bool { phase == .enabling || phase == .disabling }
@@ -48,10 +69,11 @@ final class SleepInhibitionController {
     func disconnected() {
         if phase == .on { resumeAfterDisconnect = true }
         revision += 1
+        pollIssue = nil
         if needsRelease {
             if phase != .unknown { diagnostics?.event("app", "xpc.disconnected", "phase=\(phase)", error: true) }
             phase = .unknown
-            message = "服务连接中断，等待确认睡眠设置已恢复。"
+            detail = "服务连接中断，等待确认睡眠设置已恢复。"
             onChange?()
         }
         Task { try? await lights.stop() }
@@ -67,7 +89,8 @@ final class SleepInhibitionController {
         let expected = revision
         diagnostics?.event("app", "toggle.requested", "enabled=\(enabled) previous=\(phase) revision=\(revision)")
         phase = enabled ? .enabling : .disabling
-        message = nil
+        pollIssue = nil
+        detail = nil
         onChange?()
         var attemptedEnable = false
         do {
@@ -86,7 +109,7 @@ final class SleepInhibitionController {
                         guard let self else { return }
                         do { try await self.release() } catch { }
                         self.diagnostics?.event("app", "lighting.failure", detail, error: true)
-                        self.message = detail
+                        self.detail = detail
                     }
                 }
             } else { try await lights.stop() }
@@ -111,7 +134,7 @@ final class SleepInhibitionController {
             } else if enabled { phase = .off }
             else if phase != .off { phase = .unknown }
             try? await lights.stop()
-            message = error.localizedDescription
+            detail = error.localizedDescription
             onChange?()
             throw error
         }
@@ -155,10 +178,12 @@ final class SleepInhibitionController {
                 lastCheckpoint = uptime
             }
             status = state
+            // 收到有效回复即结束本轮等待，保留独立的操作失败和安全提醒。
+            pollIssue = nil
             if state.active && !reply.ownsSession {
                 resumeAfterDisconnect = false
                 phase = .off
-                message = "防休眠会话由另一连接持有。"
+                pollIssue = .otherClient
                 try await lights.stop()
                 onChange?()
                 return
@@ -185,25 +210,25 @@ final class SleepInhibitionController {
                 }
                 if wasOn {
                     try await lights.stop()
-                    message = state.message
+                    detail = state.message
                     onChange?()
                 }
             } else if state.recoveryPending {
-                phase = .unknown; message = state.message; onChange?()
+                phase = .unknown; detail = state.message; onChange?()
                 try? await lights.stop()
             }
         } catch {
-            guard expected == revision else { return }
+            guard !Task.isCancelled, expected == revision else { return }
             if let clientError = error as? HelperClientError, clientError.isUnconfirmedStatus {
-                let waiting = "防休眠状态暂未确认，正在等待服务响应。"
-                if message != waiting { diagnostics?.event("app", "helper.status_unconfirmed", SleepDiagnosticLog.describe(error)) }
-                message = waiting
-                onChange?()
+                if pollIssue != .unconfirmed {
+                    diagnostics?.event("app", "helper.status_unconfirmed", SleepDiagnosticLog.describe(error))
+                    pollIssue = .unconfirmed
+                }
                 return
             }
-            if message != error.localizedDescription { diagnostics?.event("app", "helper.poll_failed", SleepDiagnosticLog.describe(error), error: true) }
+            if pollIssue != .failed(error.localizedDescription) { diagnostics?.event("app", "helper.poll_failed", SleepDiagnosticLog.describe(error), error: true) }
             if needsRelease { disconnected() }
-            message = error.localizedDescription
+            pollIssue = .failed(error.localizedDescription)
         }
     }
 }

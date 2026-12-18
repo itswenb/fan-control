@@ -24,6 +24,8 @@ private final class FakeSleepService: ControlServiceConnection {
     var failDisable = false
     var heartbeats = 0
     var unavailableHeartbeats = 0
+    var statusError: HelperClientError?
+    var recoveryPending = false
     var recoveryReason: SleepRecoveryReason?
     var holdEnable = false
     var enableContinuation: CheckedContinuation<Void, Never>?
@@ -37,6 +39,8 @@ private final class FakeSleepService: ControlServiceConnection {
         operations.append(request.operation)
         onRequest?(request.operation)
         switch request.operation {
+        case .sleepStatus:
+            if let statusError { throw statusError }
         case .sleepEnable:
             if holdEnable { await withCheckedContinuation { enableContinuation = $0 } }
             if ownedByAnotherClient { throw SleepInhibitionError.busy }
@@ -53,7 +57,8 @@ private final class FakeSleepService: ControlServiceConnection {
         default: break
         }
         var reply = HelperReply(available: false)
-        reply.sleepStatus = SleepInhibitionStatus(available: true, owner: active ? client : nil, active: active, recoveryReason: recoveryReason)
+        reply.sleepStatus = SleepInhibitionStatus(available: true, owner: active ? client : nil, active: active,
+                                                 recoveryPending: recoveryPending, recoveryReason: recoveryReason)
         if request.operation == .sleepDiagnostics { reply.sleepDiagnostics = "persisted helper: restore.failed code=42" }
         reply.ownsSession = active && !ownedByAnotherClient
         return reply
@@ -172,20 +177,57 @@ struct SleepControllerTests {
         try await run(store)
     }
 
+    @Test(arguments: [HelperClientError.timeout, .stateUnavailable])
+    func idleStartupDelayNeverClaimsOrWarnsAboutSleepPrevention(error: HelperClientError) async throws {
+        let service = FakeSleepService(), idle = FakeIdleSleepAssertions()
+        service.statusError = error
+        try await withStore(service: service, idle: idle) { store in
+            store.sleepControl.start()
+            try await waitUntil { service.operations.contains(.sleepStatus) }
+            #expect(store.sleepMode == .off && !store.sleepControl.needsRelease)
+            #expect(store.sleepControl.message == nil && store.sleepActionError == nil)
+            #expect(store.sleepControl.displayMessage(english: true) == nil)
+            service.statusError = nil
+            try await waitUntil(seconds: 8) { store.sleepControl.status != nil }
+            #expect(store.sleepControl.message == nil && store.sleepMode == .off)
+            #expect(service.operations.allSatisfy { $0 == .sleepStatus } && idle.events.isEmpty)
+        }
+    }
+
+    @Test func startupStillReportsUnfinishedRecovery() async throws {
+        let service = FakeSleepService()
+        service.recoveryPending = true
+        let controller = SleepInhibitionController(helper: service, lights: FakeSleepLights())
+        controller.start()
+        defer { controller.stop() }
+        try await waitUntil { controller.phase == .unknown }
+        #expect(controller.needsRelease && controller.message != nil)
+        let checks = service.operations.count
+        service.statusError = .timeout
+        try await waitUntil { service.operations.count > checks }
+        #expect(controller.message != nil && controller.needsRelease)
+        #expect(service.operations.allSatisfy { $0 == .sleepStatus })
+    }
+
     @Test func absentFreshStatusDoesNotDisableOrReconnectSleepSession() async throws {
         let service = FakeSleepService(), lights = FakeSleepLights()
         let controller = SleepInhibitionController(helper: service, lights: lights)
         try await controller.setEnabled(true)
-        service.unavailableHeartbeats = 1
+        service.unavailableHeartbeats = .max
         controller.start()
         defer { controller.stop() }
         try await waitUntil { service.heartbeats >= 1 }
         #expect(service.active && !service.operations.contains(.sleepDisable))
         #expect(controller.message?.contains("等待服务响应") == true)
+        #expect(controller.displayMessage(english: true)?.contains("Waiting for the service") == true)
+        service.unavailableHeartbeats = 0
+        try await waitUntil { controller.message == nil && service.heartbeats >= 2 }
+        #expect(controller.message == nil && controller.phase == .on)
+        #expect(service.operations.filter { $0 == .sleepEnable }.count == 1 && !service.operations.contains(.sleepDisable))
     }
 
-    private func waitUntil(_ condition: () -> Bool) async throws {
-        for _ in 0..<100 {
+    private func waitUntil(seconds: Int = 2, _ condition: () -> Bool) async throws {
+        for _ in 0..<(seconds * 50) {
             if condition() { return }
             try await Task.sleep(for: .milliseconds(20))
         }
@@ -213,6 +255,11 @@ struct SleepControllerTests {
         await #expect(throws: SleepLightingError.self) { try await controller.setEnabled(true) }
         #expect(!service.active && service.operations.isEmpty)
         #expect(controller.phase == .off && controller.message != nil)
+        let failure = controller.message
+        controller.start()
+        defer { controller.stop() }
+        try await waitUntil { controller.status != nil }
+        #expect(controller.message == failure)
     }
 
     @Test func uncertainEnableIsCompensatedWithoutAutomaticallyReenabling() async throws {
